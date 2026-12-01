@@ -303,6 +303,7 @@ class NewspaperPoster(BasePlugin):
     def __init__(self, config):
         super().__init__(config)
         self.config = config
+        self._last_analysis_error = ""
 
     def generate_settings_template(self):
         template_params = super().generate_settings_template()
@@ -364,7 +365,8 @@ class NewspaperPoster(BasePlugin):
             "i'm sorry", "i'm unable", "i cannot assist", "i can’t assist",
             "i can't assist", "i can't help", "i cannot help",
             "can't help with that", "cannot help with that",
-            "unable to comply", "copyright", "抱歉", "無法協助", "无法协助",
+            "unable to comply", "copyrighted material", "copyright policy",
+            "很抱歉", "抱歉，我無法", "抱歉,我無法", "無法協助", "无法协助",
         ]
 
         low_text = f"{headline} {subhead}".lower()
@@ -447,7 +449,7 @@ class NewspaperPoster(BasePlugin):
                 return None
 
             if not text:
-                logger.warning("Analysis returned empty text.")
+                logger.warning("Analysis returned empty text. Raw payload: %s", json.dumps(resp.json(), ensure_ascii=False)[:500])
                 return None
 
             parsed = self._parse_poster_text(text)
@@ -460,7 +462,7 @@ class NewspaperPoster(BasePlugin):
             print("=" * 60 + "\n")
 
             if self._looks_blocked_or_useless(parsed, text):
-                logger.warning("Analysis blocked/refused or unusable for %s", image_url)
+                logger.warning("Analysis blocked/refused or unusable for %s. Raw response: %r", image_url, text[:500])
                 return None
 
             return parsed
@@ -520,15 +522,22 @@ class NewspaperPoster(BasePlugin):
             f"{news_digest}\n"
         )
 
+        self._last_analysis_error = ""
         client = self.get_analysis_client(device_config, model_meta)
         if not client:
+            self._last_analysis_error = "1min.ai API key not configured"
             logger.warning("No analysis client could be initialized.")
             return None
 
         provider = (model_meta or {}).get("provider")
+        if provider != "1min":
+            self._last_analysis_error = f"unknown analysis provider: {provider}"
+            logger.warning("Unknown analysis provider: %s", provider)
+            return None
 
-        try:
-            if provider == "1min":
+        max_attempts = 2
+        for attempt in range(1, max_attempts + 1):
+            try:
                 resp = requests.post(
                     ONE_MIN_CHAT_URL,
                     headers=_one_min_headers(client),
@@ -542,45 +551,102 @@ class NewspaperPoster(BasePlugin):
                     timeout=(10, 120),
                 )
                 _raise_for_1min_status(resp, "Taiwan news feed analysis failed")
-                text = _extract_1min_result_text(resp.json())
-            else:
-                logger.warning("Unknown analysis provider: %s", provider)
-                return None
+                payload = resp.json()
+                text = _extract_1min_result_text(payload)
 
-            if not text:
-                logger.warning("News feed analysis returned empty text.")
-                return None
+                if not text:
+                    payload_preview = json.dumps(payload, ensure_ascii=False)[:500]
+                    self._last_analysis_error = f"empty response from {model_id}"
+                    logger.warning(
+                        "News feed analysis returned empty text (attempt %d/%d). Raw payload: %s",
+                        attempt,
+                        max_attempts,
+                        payload_preview,
+                    )
+                    continue
 
-            parsed = self._parse_poster_text(text)
+                parsed = self._parse_poster_text(text)
 
-            print("\n" + "=" * 60)
-            print(f"DEBUG TAIWAN NEWS ANALYSIS RESULT ({provider.upper()})")
-            print("HEADLINE:", parsed.get("headline"))
-            print("SUBHEAD:", parsed.get("subhead"))
-            print("SCENE:", parsed.get("scene"))
-            print("=" * 60 + "\n")
+                print("\n" + "=" * 60)
+                print(f"DEBUG TAIWAN NEWS ANALYSIS RESULT ({provider.upper()})")
+                print("HEADLINE:", parsed.get("headline"))
+                print("SUBHEAD:", parsed.get("subhead"))
+                print("SCENE:", parsed.get("scene"))
+                print("=" * 60 + "\n")
 
-            if self._looks_blocked_or_useless(parsed, text):
-                logger.warning("News feed analysis blocked/refused or unusable.")
-                return None
+                if self._looks_blocked_or_useless(parsed, text):
+                    preview = text.replace("\n", " ")[:300]
+                    self._last_analysis_error = f"unusable or refused output from {model_id}: {preview}"
+                    logger.warning(
+                        "News feed analysis blocked/refused or unusable (attempt %d/%d). Raw response: %r",
+                        attempt,
+                        max_attempts,
+                        text[:500],
+                    )
+                    continue
 
-            return parsed
+                self._last_analysis_error = ""
+                return parsed
 
-        except Exception as e:
-            logger.exception("News feed analysis failed: %s", e)
-            return None
+            except Exception as e:
+                self._last_analysis_error = str(e)
+                logger.exception(
+                    "News feed analysis failed (attempt %d/%d): %s",
+                    attempt,
+                    max_attempts,
+                    e,
+                )
+                # Do not retry deterministic 4xx client/auth/moderation errors.
+                status_code = getattr(getattr(e, "__cause__", None), "response", None)
+                status_code = getattr(status_code, "status_code", None)
+                if status_code in (400, 401, 403, 404):
+                    break
+
+        return None
 
 
     # Parse HEADLINE / SUBHEAD / SCENE lines from the analysis output
     def _parse_poster_text(self, text: str) -> dict:
         fields = {"HEADLINE": "", "SUBHEAD": "", "SCENE": ""}
+        label_map = {
+            "HEADLINE": "HEADLINE",
+            "標題": "HEADLINE",
+            "主標": "HEADLINE",
+            "主標題": "HEADLINE",
+            "SUBHEAD": "SUBHEAD",
+            "副標": "SUBHEAD",
+            "副標題": "SUBHEAD",
+            "SCENE": "SCENE",
+            "場景": "SCENE",
+            "畫面": "SCENE",
+        }
+        pending_field = None
         for raw in (text or "").splitlines():
-            line = raw.strip().lstrip("*#-• ").replace("**", "")
-            match = re.match(r"^(HEADLINE|SUBHEAD|SCENE)\s*[:：]\s*(.*)$", line, re.IGNORECASE)
-            if match and not fields[match.group(1).upper()]:
+            line = raw.strip()
+            if not line or line.startswith("```"):
+                continue
+            cleaned = re.sub(r"^(?:\d+[.)]\s*|[*#\-•`]+\s*)+", "", line).replace("**", "").strip()
+            match = re.match(
+                r"^(HEADLINE|SUBHEAD|SCENE|標題|主標|主標題|副標|副標題|場景|畫面)\s*[:：]\s*(.*)$",
+                cleaned,
+                re.IGNORECASE,
+            )
+            if match:
+                key = label_map[match.group(1).upper()]
                 # Quotes would break the quoted strings in the image prompt.
                 value = re.sub(r"[\"“”「」『』]", "", match.group(2)).strip()
-                fields[match.group(1).upper()] = value
+                if value and not fields[key]:
+                    fields[key] = value
+                    pending_field = None
+                elif not value and not fields[key]:
+                    pending_field = key
+                else:
+                    pending_field = None
+            elif pending_field and not fields[pending_field]:
+                value = re.sub(r"[\"“”「」『』]", "", cleaned).strip()
+                if value:
+                    fields[pending_field] = value
+                    pending_field = None
         return {
             "headline": fields["HEADLINE"],
             "subhead": fields["SUBHEAD"],
@@ -664,8 +730,9 @@ class NewspaperPoster(BasePlugin):
             )
 
             if not analysis:
+                detail = f" ({self._last_analysis_error})" if self._last_analysis_error else ""
                 raise RuntimeError(
-                    "Could not select and summarize a headline from the Taiwan/International news feed."
+                    f"Could not select and summarize a headline from the Taiwan/International news feed{detail}."
                 )
         else:
             # 1. Resolve Newspaper Settings
@@ -791,7 +858,15 @@ class NewspaperPoster(BasePlugin):
             )
             _raise_for_1min_status(resp, "1min.ai image request failed")
         except Exception as e:
-            raise RuntimeError(f"Image generation failed: {e}")
+            logger.error(
+                "1min.ai image request failed (model=%s, size=%s): %s\n"
+                "==== ORIGINAL IMAGE PROMPT ====\n%s\n==== END ORIGINAL IMAGE PROMPT ====",
+                image_model_id,
+                size,
+                e,
+                ai_prompt,
+            )
+            raise RuntimeError(f"Image generation failed: {e}") from e
 
         # 3. Download and Process Image
         image_url = _extract_1min_image_url(resp.json())

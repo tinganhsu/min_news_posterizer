@@ -263,6 +263,138 @@ class PluginIntegrationTests(unittest.TestCase):
         self.assertIn("台積電台南新廠動工", second_payload["promptObject"]["prompt"])
         self.assertIn("Traditional Chinese (Taiwan, 繁體中文)", second_payload["promptObject"]["prompt"])
 
+    def test_parse_poster_text_handles_chinese_labels_numbering_and_multiline(self):
+        plugin = self.mod.NewspaperPoster(config={})
+
+        parsed_zh = plugin._parse_poster_text(
+            "```\n"
+            "1. 標題：央行維持利率不變\n"
+            "2. 副標：考量通膨趨緩與出口動能穩健\n"
+            "3. 場景：Central bank building in Taipei with financial charts\n"
+            "```"
+        )
+        self.assertEqual(parsed_zh["headline"], "央行維持利率不變")
+        self.assertEqual(parsed_zh["subhead"], "考量通膨趨緩與出口動能穩健")
+        self.assertEqual(parsed_zh["scene"], "Central bank building in Taipei with financial charts")
+
+        parsed_multiline = plugin._parse_poster_text(
+            "HEADLINE:\n"
+            "台積電先進封裝擴產\n"
+            "SUBHEAD:\n"
+            "AI晶片需求強勁帶動今年資本支出上調\n"
+            "SCENE:\n"
+            "Cleanroom engineers inspecting glowing wafers in a modern fab.\n"
+        )
+        self.assertEqual(parsed_multiline["headline"], "台積電先進封裝擴產")
+        self.assertEqual(parsed_multiline["subhead"], "AI晶片需求強勁帶動今年資本支出上調")
+        self.assertEqual(parsed_multiline["scene"], "Cleanroom engineers inspecting glowing wafers in a modern fab.")
+
+    def test_looks_blocked_or_useless_allows_copyright_news_and_blocks_refusals(self):
+        plugin = self.mod.NewspaperPoster(config={})
+
+        valid_raw = (
+            "HEADLINE: 歐盟通過AI版權新規\n"
+            "SUBHEAD: 要求科技業揭露訓練資料來源\n"
+            "SCENE: European parliament hall with glowing copyright symbol and server racks."
+        )
+        parsed = plugin._parse_poster_text(valid_raw)
+        self.assertFalse(plugin._looks_blocked_or_useless(parsed, valid_raw))
+
+        refusal_raw = "很抱歉，我無法協助處理這則新聞。"
+        self.assertTrue(plugin._looks_blocked_or_useless(plugin._parse_poster_text(refusal_raw), refusal_raw))
+
+    def test_analyze_news_feed_retries_once_on_empty_response(self):
+        plugin = self.mod.NewspaperPoster(config={})
+        device_config = MagicMock()
+        device_config.load_env_key.return_value = "test-api-key"
+
+        empty_resp = MagicMock()
+        empty_resp.raise_for_status.return_value = None
+        empty_resp.json.return_value = {"aiRecord": {"aiRecordDetail": {"resultObject": []}}}
+
+        ok_resp = MagicMock()
+        ok_resp.raise_for_status.return_value = None
+        ok_resp.json.return_value = {
+            "aiRecord": {
+                "aiRecordDetail": {
+                    "resultObject": [
+                        "HEADLINE: 台灣出口連五月成長\n"
+                        "SUBHEAD: AI伺服器需求推升科技業表現\n"
+                        "SCENE: Cargo ships at Kaohsiung port with glowing circuit motifs."
+                    ]
+                }
+            }
+        }
+
+        with patch.object(self.mod.requests, "post", side_effect=[empty_resp, ok_resp]) as mock_post:
+            result = plugin.analyze_news_feed(
+                news_digest="1. [公視新聞] 台灣出口連五月成長",
+                focus="Taiwan news",
+                model_id="gpt-6-luna",
+                model_meta={"provider": "1min"},
+                device_config=device_config,
+            )
+
+        self.assertIsNotNone(result)
+        self.assertEqual(result["headline"], "台灣出口連五月成長")
+        self.assertEqual(mock_post.call_count, 2)
+
+    def test_generate_image_includes_failure_reason_when_analysis_fails(self):
+        plugin = self.mod.NewspaperPoster(config={})
+        device_config = MagicMock()
+        device_config.load_env_key.return_value = "test-api-key"
+
+        bad_resp = MagicMock()
+        bad_resp.status_code = 400
+        http_err = self.mod.requests.HTTPError("400 Client Error: Bad Request")
+        http_err.response = bad_resp
+        bad_resp.raise_for_status.side_effect = http_err
+        bad_resp.json.return_value = {"errorCode": "MODERATION_BLOCKED"}
+
+        sample_items = [NewsItem(source="公視新聞", title="測試新聞")]
+
+        with (
+            patch.object(self.mod, "fetch_taiwan_news_items", return_value=(sample_items, "Taiwan news")),
+            patch.object(self.mod.requests, "post", return_value=bad_resp) as mock_post,
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                plugin.generate_image({"sourceType": "taiwan_rss"}, device_config)
+
+        # Should not retry deterministic 400 errors and should expose the reason in RuntimeError.
+        self.assertEqual(mock_post.call_count, 1)
+        self.assertIn("MODERATION_BLOCKED", str(ctx.exception))
+
+    def test_generate_1min_image_logs_original_prompt_when_rejected(self):
+        plugin = self.mod.NewspaperPoster(config={})
+        device_config = MagicMock()
+        device_config.load_env_key.return_value = "test-api-key"
+        device_config.get_config.return_value = "horizontal"
+        device_config.get_resolution.return_value = (800, 480)
+
+        rejected_resp = MagicMock()
+        rejected_resp.status_code = 400
+        http_err = self.mod.requests.HTTPError("400 Client Error: Bad Request")
+        http_err.response = rejected_resp
+        rejected_resp.raise_for_status.side_effect = http_err
+        rejected_resp.json.return_value = {
+            "errorCode": "MODERATION_BLOCKED",
+            "message": "Your request was blocked by our moderation system.",
+        }
+
+        original_prompt = 'NEWS POSTER SCENE: Parliament debate in Taipei.\n1. Headline: "國會審議新法案"'
+
+        with (
+            patch.object(self.mod.requests, "post", return_value=rejected_resp),
+            self.assertLogs(self.mod.logger.name, level="ERROR") as log_ctx,
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                plugin.generate_1min_image(original_prompt, {"imageModel": "gpt-image-2.5-flare"}, device_config)
+
+        self.assertIn("MODERATION_BLOCKED", str(ctx.exception))
+        joined_logs = "\n".join(log_ctx.output)
+        self.assertIn("ORIGINAL IMAGE PROMPT", joined_logs)
+        self.assertIn(original_prompt, joined_logs)
+
 
 if __name__ == "__main__":
     unittest.main()
