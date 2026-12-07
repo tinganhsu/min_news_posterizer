@@ -198,6 +198,19 @@ class PluginIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(self.mod._resolve_source_type({"sourceType": "newspaper"}), "newspaper")
 
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        patcher = patch.object(self.mod, "LAST_SUCCESS_IMAGE", Path(self._tmp.name) / "last.png")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        sleeper = patch.object(self.mod.time, "sleep")
+        self.mock_sleep = sleeper.start()
+        self.addCleanup(sleeper.stop)
+
     def test_generate_image_taiwan_rss_end_to_end(self):
         plugin = self.mod.NewspaperPoster(config={})
 
@@ -363,6 +376,56 @@ class PluginIntegrationTests(unittest.TestCase):
         # Should not retry deterministic 400 errors and should expose the reason in RuntimeError.
         self.assertEqual(mock_post.call_count, 1)
         self.assertIn("MODERATION_BLOCKED", str(ctx.exception))
+
+    def test_analyze_news_feed_backs_off_between_retries(self):
+        plugin = self.mod.NewspaperPoster(config={})
+        device_config = MagicMock()
+        device_config.load_env_key.return_value = "test-api-key"
+
+        empty_resp = MagicMock()
+        empty_resp.raise_for_status.return_value = None
+        empty_resp.json.return_value = {"aiRecord": {"aiRecordDetail": {"resultObject": []}}}
+
+        with patch.object(self.mod.requests, "post", return_value=empty_resp) as mock_post:
+            result = plugin.analyze_news_feed(
+                news_digest="1. [公視新聞] 測試",
+                focus="Taiwan news",
+                model_id="gpt-6-luna",
+                model_meta={"provider": "1min"},
+                device_config=device_config,
+            )
+
+        self.assertIsNone(result)
+        self.assertEqual(mock_post.call_count, 3)
+        self.assertEqual([c.args[0] for c in self.mock_sleep.call_args_list], [2, 6])
+
+    def test_empty_response_log_shows_record_detail(self):
+        payload = {"aiRecord": {"teamUser": {"userName": "x" * 2000}, "status": "SUCCESS",
+                                "aiRecordDetail": {"resultObject": []}}}
+        summary = self.mod._summarize_1min_payload(payload)
+        self.assertIn("SUCCESS", summary)
+        self.assertIn("resultObject", summary)
+        self.assertNotIn("userName", summary)
+
+    def test_generate_image_reuses_last_success_when_generation_fails(self):
+        plugin = self.mod.NewspaperPoster(config={})
+        device_config = MagicMock()
+        device_config.load_env_key.return_value = "test-api-key"
+
+        good = Image.new("RGB", (800, 480), color=(10, 20, 30))
+        with patch.object(plugin, "_generate_image_impl", return_value=good):
+            plugin.generate_image({}, device_config)
+
+        with patch.object(plugin, "_generate_image_impl", side_effect=RuntimeError("boom")):
+            img = plugin.generate_image({}, device_config)
+        self.assertEqual(img.size, (800, 480))
+        self.assertEqual(img.getpixel((0, 0)), (10, 20, 30))
+
+    def test_generate_image_raises_when_no_previous_success(self):
+        plugin = self.mod.NewspaperPoster(config={})
+        with patch.object(plugin, "_generate_image_impl", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                plugin.generate_image({}, MagicMock())
 
     def test_generate_1min_image_logs_original_prompt_when_rejected(self):
         plugin = self.mod.NewspaperPoster(config={})

@@ -42,6 +42,9 @@ PLUGIN_ID = "min_news_posterizer"
 MAX_IMAGE_PROMPT_CHARS = 4000
 
 VIBES_FILE = Path(__file__).parent / "vibes.json"
+LAST_SUCCESS_IMAGE = Path(__file__).parent / ".last_success_poster.png"
+# Seconds to wait before attempts 2, 3, ... of the news analysis call.
+ANALYSIS_RETRY_DELAYS = (2, 6)
 
 # Model registry - Image = 1min.ai, Front Page Analysis = 1min.ai
 MODEL_CATALOG = {
@@ -98,6 +101,18 @@ def _extract_1min_result_text(payload: dict) -> str:
     if isinstance(result, str):
         return result.strip()
     return ""
+
+def _summarize_1min_payload(payload: dict, limit: int = 1500) -> str:
+    """Compact payload for logs: skips team/user metadata that hides the useful fields."""
+    record = (payload or {}).get("aiRecord") or {}
+    summary = {
+        "status": record.get("status"),
+        "model": record.get("model"),
+        "type": record.get("type"),
+        "aiRecordDetail": record.get("aiRecordDetail"),
+        "other_top_level_keys": [k for k in payload if k != "aiRecord"],
+    }
+    return json.dumps(summary, ensure_ascii=False, default=str)[:limit]
 
 def _extract_1min_image_url(payload: dict) -> str:
     record = payload.get("aiRecord") or {}
@@ -535,8 +550,10 @@ class NewspaperPoster(BasePlugin):
             logger.warning("Unknown analysis provider: %s", provider)
             return None
 
-        max_attempts = 2
+        max_attempts = len(ANALYSIS_RETRY_DELAYS) + 1
         for attempt in range(1, max_attempts + 1):
+            if attempt > 1:
+                time.sleep(ANALYSIS_RETRY_DELAYS[attempt - 2])
             try:
                 resp = requests.post(
                     ONE_MIN_CHAT_URL,
@@ -555,7 +572,7 @@ class NewspaperPoster(BasePlugin):
                 text = _extract_1min_result_text(payload)
 
                 if not text:
-                    payload_preview = json.dumps(payload, ensure_ascii=False)[:500]
+                    payload_preview = _summarize_1min_payload(payload)
                     self._last_analysis_error = f"empty response from {model_id}"
                     logger.warning(
                         "News feed analysis returned empty text (attempt %d/%d). Raw payload: %s",
@@ -698,6 +715,39 @@ class NewspaperPoster(BasePlugin):
 
     # Decide what to generate (fetch news/front page → analyze → build prompt)
     def generate_image(self, settings, device_config):
+        """
+        Generate a poster; on failure reuse the last successful poster so the
+        display keeps showing news instead of skipping this loop.
+        """
+        try:
+            image = self._generate_image_impl(settings, device_config)
+        except Exception as e:
+            cached = self._load_last_success_image()
+            if cached is None:
+                raise
+            logger.error("Poster generation failed, reusing last successful poster: %s", e)
+            return cached
+        self._save_last_success_image(image)
+        return image
+
+    def _save_last_success_image(self, image: Image.Image) -> None:
+        try:
+            tmp_path = LAST_SUCCESS_IMAGE.with_suffix(".tmp.png")
+            image.save(tmp_path, format="PNG")
+            os.replace(tmp_path, LAST_SUCCESS_IMAGE)
+        except Exception as e:
+            logger.warning("Could not save last successful poster: %s", e)
+
+    def _load_last_success_image(self):
+        try:
+            if LAST_SUCCESS_IMAGE.exists():
+                with Image.open(LAST_SUCCESS_IMAGE) as img:
+                    return img.convert("RGB")
+        except Exception as e:
+            logger.warning("Could not load last successful poster: %s", e)
+        return None
+
+    def _generate_image_impl(self, settings, device_config):
         """
         Coordinates the workflow:
         1. Fetch Taiwan/International RSS news or newspaper front page
