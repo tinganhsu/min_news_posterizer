@@ -407,6 +407,14 @@ class PluginIntegrationTests(unittest.TestCase):
         self.assertIn("resultObject", summary)
         self.assertNotIn("userName", summary)
 
+    def test_failure_log_survives_long_prompt(self):
+        payload = {"aiRecord": {"status": "FAILURE", "model": "gpt-6-luna",
+                                "aiRecordDetail": {"promptObject": {"prompt": "新聞" * 3000},
+                                                   "resultObject": ["quota exceeded"]}}}
+        summary = self.mod._summarize_1min_payload(payload)
+        self.assertIn("FAILURE", summary)
+        self.assertIn("quota exceeded", summary)
+
     def test_generate_image_reuses_last_success_when_generation_fails(self):
         plugin = self.mod.NewspaperPoster(config={})
         device_config = MagicMock()

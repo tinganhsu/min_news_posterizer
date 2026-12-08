@@ -105,11 +105,13 @@ def _extract_1min_result_text(payload: dict) -> str:
 def _summarize_1min_payload(payload: dict, limit: int = 1500) -> str:
     """Compact payload for logs: skips team/user metadata that hides the useful fields."""
     record = (payload or {}).get("aiRecord") or {}
+    # promptObject echoes the whole prompt and would push the result/error past the limit.
+    detail = {k: v for k, v in (record.get("aiRecordDetail") or {}).items() if k != "promptObject"}
     summary = {
         "status": record.get("status"),
         "model": record.get("model"),
         "type": record.get("type"),
-        "aiRecordDetail": record.get("aiRecordDetail"),
+        "aiRecordDetail": detail,
         "other_top_level_keys": [k for k in payload if k != "aiRecord"],
     }
     return json.dumps(summary, ensure_ascii=False, default=str)[:limit]
