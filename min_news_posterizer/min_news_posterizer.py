@@ -595,11 +595,15 @@ class NewspaperPoster(BasePlugin):
                 if not text and _is_content_policy_violation(payload):
                     policy_blocked = True
                     self._last_analysis_error = f"content policy violation from {model_id}"
+                    lines = news_digest.splitlines()
                     logger.warning(
                         "News feed analysis refused by the provider's content policy (%d headlines). %s",
-                        len(news_digest.splitlines()),
+                        len(lines),
                         _summarize_1min_payload(payload),
                     )
+                    if len(lines) == 1:
+                        # Narrowed down to one item: say which, so a false positive can be reported.
+                        logger.warning("Refused headline: %s", lines[0][:300])
                     break  # the same input is refused again; do not resend it
 
                 if not text:

@@ -410,7 +410,9 @@ class PluginIntegrationTests(unittest.TestCase):
             calls.append(kw["json"]["promptObject"]["prompt"])
             return self._policy_resp()
 
-        self.assertIsNone(self._analyze(plugin, "1. [A] bad", post))
+        with self.assertLogs(self.mod.logger, level="WARNING") as logs:
+            self.assertIsNone(self._analyze(plugin, "1. [A] bad", post))
+        self.assertTrue(any("Refused headline: 1. [A] bad" in m for m in logs.output))
         self.assertEqual(len(calls), 1)  # single headline: nothing to split, no identical retries
         self.assertEqual(self.mock_sleep.call_count, 0)
 
