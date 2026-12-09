@@ -429,6 +429,45 @@ class PluginIntegrationTests(unittest.TestCase):
         self.assertEqual(img.size, (800, 480))
         self.assertEqual(img.getpixel((0, 0)), (10, 20, 30))
 
+    def _config_with_image_dir(self, path):
+        cfg = MagicMock()
+        cfg.plugin_image_dir = str(path)
+        return cfg
+
+    def test_last_success_is_kept_in_the_plugin_image_dir(self):
+        from pathlib import Path
+        plugin = self.mod.NewspaperPoster(config={})
+        image_dir = Path(self._tmp.name) / "plugin-images"  # does not exist yet
+        cfg = self._config_with_image_dir(image_dir)
+        good = Image.new("RGB", (800, 480), color=(10, 20, 30))
+        with patch.object(plugin, "_generate_image_impl", return_value=good):
+            plugin.generate_image({}, cfg)
+        self.assertTrue((image_dir / self.mod.LAST_SUCCESS_NAME).exists())
+        self.assertFalse((Path(self._tmp.name) / "last.png").exists())
+
+    def test_last_success_survives_a_new_plugin_instance_after_a_failure(self):
+        """A restart or rebuild keeps the host's image dir, so the poster is still there."""
+        from pathlib import Path
+        cfg = self._config_with_image_dir(Path(self._tmp.name) / "plugin-images")
+        good = Image.new("RGB", (800, 480), color=(10, 20, 30))
+        first = self.mod.NewspaperPoster(config={})
+        with patch.object(first, "_generate_image_impl", return_value=good):
+            first.generate_image({}, cfg)
+        second = self.mod.NewspaperPoster(config={})
+        with patch.object(second, "_generate_image_impl", side_effect=RuntimeError("boom")):
+            img = second.generate_image({}, cfg)
+        self.assertEqual(img.getpixel((0, 0)), (10, 20, 30))
+
+    def test_poster_saved_at_the_old_location_is_still_reused(self):
+        from pathlib import Path
+        old = Path(self._tmp.name) / "last.png"
+        Image.new("RGB", (800, 480), color=(1, 2, 3)).save(old)
+        cfg = self._config_with_image_dir(Path(self._tmp.name) / "plugin-images")
+        plugin = self.mod.NewspaperPoster(config={})
+        with patch.object(plugin, "_generate_image_impl", side_effect=RuntimeError("boom")):
+            img = plugin.generate_image({}, cfg)
+        self.assertEqual(img.getpixel((0, 0)), (1, 2, 3))
+
     def test_generate_image_raises_when_no_previous_success(self):
         plugin = self.mod.NewspaperPoster(config={})
         with patch.object(plugin, "_generate_image_impl", side_effect=RuntimeError("boom")):

@@ -42,7 +42,9 @@ PLUGIN_ID = "min_news_posterizer"
 MAX_IMAGE_PROMPT_CHARS = 4000
 
 VIBES_FILE = Path(__file__).parent / "vibes.json"
+# Old location, inside the plugin directory: lost whenever the app image is rebuilt.
 LAST_SUCCESS_IMAGE = Path(__file__).parent / ".last_success_poster.png"
+LAST_SUCCESS_NAME = f"{PLUGIN_ID}_last_success.png"
 # Seconds to wait before attempts 2, 3, ... of the news analysis call.
 ANALYSIS_RETRY_DELAYS = (2, 6)
 
@@ -724,29 +726,41 @@ class NewspaperPoster(BasePlugin):
         try:
             image = self._generate_image_impl(settings, device_config)
         except Exception as e:
-            cached = self._load_last_success_image()
+            cached = self._load_last_success_image(device_config)
             if cached is None:
                 raise
             logger.error("Poster generation failed, reusing last successful poster: %s", e)
             return cached
-        self._save_last_success_image(image)
+        self._save_last_success_image(image, device_config)
         return image
 
-    def _save_last_success_image(self, image: Image.Image) -> None:
-        try:
-            tmp_path = LAST_SUCCESS_IMAGE.with_suffix(".tmp.png")
-            image.save(tmp_path, format="PNG")
-            os.replace(tmp_path, LAST_SUCCESS_IMAGE)
-        except Exception as e:
-            logger.warning("Could not save last successful poster: %s", e)
+    @staticmethod
+    def _last_success_path(device_config) -> Path:
+        """Last good poster, kept in the host's plugin image dir so it survives rebuilds."""
+        image_dir = getattr(device_config, "plugin_image_dir", None)
+        if isinstance(image_dir, (str, os.PathLike)) and str(image_dir):
+            return Path(image_dir) / LAST_SUCCESS_NAME
+        return LAST_SUCCESS_IMAGE
 
-    def _load_last_success_image(self):
+    def _save_last_success_image(self, image: Image.Image, device_config=None) -> None:
+        path = self._last_success_path(device_config)
         try:
-            if LAST_SUCCESS_IMAGE.exists():
-                with Image.open(LAST_SUCCESS_IMAGE) as img:
-                    return img.convert("RGB")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = path.with_suffix(".tmp.png")
+            image.save(tmp_path, format="PNG")
+            os.replace(tmp_path, path)
         except Exception as e:
-            logger.warning("Could not load last successful poster: %s", e)
+            logger.warning("Could not save last successful poster to %s: %s", path, e)
+
+    def _load_last_success_image(self, device_config=None):
+        # The old in-plugin file is still read so an upgrade keeps its poster.
+        for path in (self._last_success_path(device_config), LAST_SUCCESS_IMAGE):
+            try:
+                if path.exists():
+                    with Image.open(path) as img:
+                        return img.convert("RGB")
+            except Exception as e:
+                logger.warning("Could not load last successful poster from %s: %s", path, e)
         return None
 
     def _generate_image_impl(self, settings, device_config):
