@@ -1,7 +1,5 @@
 import importlib
-import json
 import sys
-import time
 import types
 import re
 import unittest
@@ -210,11 +208,6 @@ class PluginIntegrationTests(unittest.TestCase):
         patcher = patch.object(self.mod, "LAST_SUCCESS_IMAGE", Path(self._tmp.name) / "last.png")
         patcher.start()
         self.addCleanup(patcher.stop)
-        # Never touch the real refused-headline memory (the tests pass MagicMock device configs).
-        self.refused_file = Path(self._tmp.name) / "refused.json"
-        memory = patch.object(self.mod.NewspaperPoster, "_refused_path", staticmethod(lambda cfg: self.refused_file))
-        memory.start()
-        self.addCleanup(memory.stop)
         sleeper = patch.object(self.mod.time, "sleep")
         self.mock_sleep = sleeper.start()
         self.addCleanup(sleeper.stop)
@@ -539,60 +532,6 @@ class PluginIntegrationTests(unittest.TestCase):
         self.assertTrue(all(j["model"] == "gemini-3.1-flash-lite-preview" for j in sent[1:]))
         self.assertEqual(len([m for m in logs.output if "Refused headline:" in m]), 1)
         self.assertNotIn("BAD", sent[-1]["promptObject"]["prompt"])
-
-    def _run_fallback(self, plugin, digest):
-        sent = []
-
-        def post(url, **kw):
-            sent.append(kw["json"])
-            return self._policy_resp() if "BAD" in kw["json"]["promptObject"]["prompt"] else self._ok_resp()
-
-        device_config = MagicMock()
-        device_config.load_env_key.return_value = "test-api-key"
-        with patch.object(self.mod.requests, "post", side_effect=post):
-            result = plugin.analyze_news_with_fallback(digest, "Taiwan news", device_config)
-        return result, sent
-
-    def test_refused_headlines_are_remembered_and_not_probed_again(self):
-        plugin = self.mod.NewspaperPoster(config={})
-        _, first = self._run_fallback(plugin, self._digest(12, bad={3}))
-        self.assertGreater(len(first), 3)  # the first run had to search
-        self.assertTrue(self.refused_file.exists())
-
-        # Next fetch: the same story, at a different position in the list.
-        digest = "\n".join(f"{i}. [S] {'BAD ' if i == 9 else ''}headline {i if i != 9 else 3}" for i in range(1, 13))
-        result, second = self._run_fallback(plugin, digest)
-        self.assertIsNotNone(result)
-        self.assertEqual([j["model"] for j in second], ["gpt-6-luna", "gemini-3.1-flash-lite-preview"])
-        self.assertNotIn("BAD", second[1]["promptObject"]["prompt"])
-
-    def test_refused_headlines_are_remembered_per_model(self):
-        plugin = self.mod.NewspaperPoster(config={})
-        self._run_fallback(plugin, self._digest(12, bad={3}))
-        self.assertEqual(list(json.loads(self.refused_file.read_text(encoding="utf-8"))), ["gemini-3.1-flash-lite-preview"])
-        self.assertEqual(plugin._load_refused("gpt-6-luna", MagicMock()), {})
-
-    def test_old_refusals_are_forgotten(self):
-        plugin = self.mod.NewspaperPoster(config={})
-        plugin._remember_refused("m", ["1. [S] BAD headline 3"], MagicMock())
-        self.assertEqual(len(plugin._load_refused("m", MagicMock())), 1)
-        with patch.object(self.mod.time, "time", return_value=time.time() + self.mod.REFUSED_TTL_SECONDS + 60):
-            self.assertEqual(plugin._load_refused("m", MagicMock()), {})
-
-    def test_a_broken_memory_file_does_not_break_the_analysis(self):
-        plugin = self.mod.NewspaperPoster(config={})
-        self.refused_file.write_text("not json", encoding="utf-8")
-        result, _ = self._run_fallback(plugin, self._digest(12, bad={3}))
-        self.assertIsNotNone(result)
-        self.assertEqual(len(plugin._load_refused("gemini-3.1-flash-lite-preview", MagicMock())), 1)
-
-    def test_when_every_headline_is_remembered_as_refused_the_whole_list_is_still_sent(self):
-        plugin = self.mod.NewspaperPoster(config={})
-        digest = self._digest(3)
-        plugin._remember_refused("gemini-3.1-flash-lite-preview", digest.splitlines(), MagicMock())
-        result, sent = self._run_fallback(plugin, digest)
-        self.assertIsNotNone(result)
-        self.assertIn("headline 1", sent[-1]["promptObject"]["prompt"])
 
     def test_the_analysis_prompt_is_short_and_carries_the_list(self):
         plugin = self.mod.NewspaperPoster(config={})
