@@ -500,32 +500,32 @@ class PluginIntegrationTests(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertEqual(self._models_called(sent), ["gpt-6-luna"])
 
-    def test_a_refusal_goes_to_the_fallback_model_with_the_whole_list(self):
+    def _server_error_resp(self):
+        resp = MagicMock()
+        resp.status_code = 500
+        err = self.mod.requests.HTTPError("500 Server Error")
+        err.response = resp
+        resp.raise_for_status.side_effect = err
+        return resp
+
+    def test_a_refusal_is_searched_with_the_main_model_and_the_fallback_is_not_needed(self):
         plugin = self.mod.NewspaperPoster(config={})
-        sent = []
-
-        def post(url, **kw):
-            sent.append(kw["json"])
-            return self._policy_resp() if kw["json"]["model"] == "gpt-6-luna" else self._ok_resp()
-
-        device_config = MagicMock()
-        device_config.load_env_key.return_value = "test-api-key"
-        with patch.object(self.mod.requests, "post", side_effect=post):
-            with self.assertLogs(self.mod.logger, level="WARNING") as logs:
-                result = plugin.analyze_news_with_fallback(self._digest(28, bad={5, 17}), "Taiwan news", device_config)
+        result, sent = self._run_fallback(plugin, self._digest(28, bad={5, 17}))
 
         self.assertEqual(result["headline"], "台灣出口連五月成長")
-        # exactly one call per model: no hunting for refused headlines when the fallback accepts them
-        self.assertEqual(self._models_called(sent), ["gpt-6-luna", "gemini-3.1-flash-lite-preview"])
-        self.assertIn("BAD headline 5", sent[1]["promptObject"]["prompt"])
-        self.assertTrue(any("trying gemini-3.1-flash-lite-preview" in m for m in logs.output))
+        self.assertTrue(all(j["model"] == "gpt-6-luna" for j in sent))
+        self.assertNotIn("BAD", sent[-1]["promptObject"]["prompt"])
+        self.assertEqual(
+            len(plugin._load_refused("gpt-6-luna", MagicMock())), 2)
 
-    def test_when_the_fallback_refuses_too_the_refused_headlines_are_searched_with_it(self):
+    def test_the_fallback_searches_too_when_the_main_model_fails_otherwise(self):
         plugin = self.mod.NewspaperPoster(config={})
         sent = []
 
         def post(url, **kw):
             sent.append(kw["json"])
+            if kw["json"]["model"] == "gpt-6-luna":
+                return self._server_error_resp()
             return self._policy_resp() if "BAD" in kw["json"]["promptObject"]["prompt"] else self._ok_resp()
 
         device_config = MagicMock()
@@ -536,9 +536,14 @@ class PluginIntegrationTests(unittest.TestCase):
 
         self.assertIsNotNone(result)
         self.assertEqual(sent[0]["model"], "gpt-6-luna")
-        self.assertTrue(all(j["model"] == "gemini-3.1-flash-lite-preview" for j in sent[1:]))
+        self.assertTrue(any("trying gemini-3.1-flash-lite-preview" in m for m in logs.output))
+        models = [j["model"] for j in sent]  # the 500s are retried, then the fallback takes over
+        first_fallback = models.index("gemini-3.1-flash-lite-preview")
+        self.assertTrue(all(m == "gpt-6-luna" for m in models[:first_fallback]))
+        self.assertTrue(all(m == "gemini-3.1-flash-lite-preview" for m in models[first_fallback:]))
         self.assertEqual(len([m for m in logs.output if "Refused headline:" in m]), 1)
         self.assertNotIn("BAD", sent[-1]["promptObject"]["prompt"])
+        self.assertEqual(len(plugin._load_refused("gemini-3.1-flash-lite-preview", MagicMock())), 1)
 
     def _run_fallback(self, plugin, digest):
         sent = []
@@ -556,21 +561,21 @@ class PluginIntegrationTests(unittest.TestCase):
     def test_refused_headlines_are_remembered_and_not_probed_again(self):
         plugin = self.mod.NewspaperPoster(config={})
         _, first = self._run_fallback(plugin, self._digest(12, bad={3}))
-        self.assertGreater(len(first), 3)  # the first run had to search
+        self.assertGreater(len(first), 2)  # the first run had to search
         self.assertTrue(self.refused_file.exists())
 
         # Next fetch: the same story, at a different position in the list.
         digest = "\n".join(f"{i}. [S] {'BAD ' if i == 9 else ''}headline {i if i != 9 else 3}" for i in range(1, 13))
         result, second = self._run_fallback(plugin, digest)
         self.assertIsNotNone(result)
-        self.assertEqual([j["model"] for j in second], ["gpt-6-luna", "gemini-3.1-flash-lite-preview"])
-        self.assertNotIn("BAD", second[1]["promptObject"]["prompt"])
+        self.assertEqual([j["model"] for j in second], ["gpt-6-luna"])  # one call, no search
+        self.assertNotIn("BAD", second[0]["promptObject"]["prompt"])
 
     def test_refused_headlines_are_remembered_per_model(self):
         plugin = self.mod.NewspaperPoster(config={})
         self._run_fallback(plugin, self._digest(12, bad={3}))
-        self.assertEqual(list(json.loads(self.refused_file.read_text(encoding="utf-8"))), ["gemini-3.1-flash-lite-preview"])
-        self.assertEqual(plugin._load_refused("gpt-6-luna", MagicMock()), {})
+        self.assertEqual(list(json.loads(self.refused_file.read_text(encoding="utf-8"))), ["gpt-6-luna"])
+        self.assertEqual(plugin._load_refused("gemini-3.1-flash-lite-preview", MagicMock()), {})
 
     def test_old_refusals_are_forgotten(self):
         plugin = self.mod.NewspaperPoster(config={})
@@ -584,12 +589,12 @@ class PluginIntegrationTests(unittest.TestCase):
         self.refused_file.write_text("not json", encoding="utf-8")
         result, _ = self._run_fallback(plugin, self._digest(12, bad={3}))
         self.assertIsNotNone(result)
-        self.assertEqual(len(plugin._load_refused("gemini-3.1-flash-lite-preview", MagicMock())), 1)
+        self.assertEqual(len(plugin._load_refused("gpt-6-luna", MagicMock())), 1)
 
     def test_when_every_headline_is_remembered_as_refused_the_whole_list_is_still_sent(self):
         plugin = self.mod.NewspaperPoster(config={})
         digest = self._digest(3)
-        plugin._remember_refused("gemini-3.1-flash-lite-preview", digest.splitlines(), MagicMock())
+        plugin._remember_refused("gpt-6-luna", digest.splitlines(), MagicMock())
         result, sent = self._run_fallback(plugin, digest)
         self.assertIsNotNone(result)
         self.assertIn("headline 1", sent[-1]["promptObject"]["prompt"])

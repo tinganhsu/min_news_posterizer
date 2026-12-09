@@ -430,43 +430,40 @@ class NewspaperPoster(BasePlugin):
         except Exception as e:  # noqa: BLE001
             logger.warning("Could not save refused headlines: %s", e)
 
+    def _without_known_refused(self, news_digest, model_id, device_config) -> str:
+        """The digest minus the headlines ``model_id`` refused before (unchanged if that would leave none)."""
+        known = self._load_refused(model_id, device_config)
+        lines = news_digest.splitlines()
+        kept = [ln for ln in lines if self._headline_key(ln) not in known]
+        if not kept or len(kept) == len(lines):
+            return news_digest
+        logger.info("Leaving out %d headline(s) that %s refused before", len(lines) - len(kept), model_id)
+        return "\n".join(kept)
+
     def analyze_news_with_fallback(self, news_digest, focus, device_config, traditional_chinese=True):
         """Analyze the headlines with ANALYSIS_MODEL; if that fails, retry with ANALYSIS_FALLBACK_MODEL.
 
-        The first model is not asked to hunt for the refused headlines: the fallback gets
-        the complete list first, and only if it is refused too is the list narrowed down.
+        Each model is given the list without the headlines it is known to refuse. If a model
+        refuses the list anyway, the refused headlines are searched for and remembered, and the
+        poster is chosen from the rest. The fallback only runs if that leaves no result.
         """
-        result = self.analyze_news_feed(
-            news_digest=news_digest,
-            focus=focus,
-            model_id=ANALYSIS_MODEL,
-            model_meta=ONE_MIN_META,
-            device_config=device_config,
-            traditional_chinese=traditional_chinese,
-            _probe=True,
-        )
-        if result:
-            return result
-        logger.warning(
-            "Headline analysis with %s failed (%s); trying %s",
-            ANALYSIS_MODEL, self._last_analysis_error or "no detail", ANALYSIS_FALLBACK_MODEL,
-        )
-        known = self._load_refused(ANALYSIS_FALLBACK_MODEL, device_config)
-        lines = news_digest.splitlines()
-        kept = [ln for ln in lines if self._headline_key(ln) not in known]
-        if kept and len(kept) < len(lines):
-            logger.info(
-                "Leaving out %d headline(s) that %s refused before", len(lines) - len(kept), ANALYSIS_FALLBACK_MODEL
+        for index, model_id in enumerate((ANALYSIS_MODEL, ANALYSIS_FALLBACK_MODEL)):
+            if index:
+                logger.warning(
+                    "Headline analysis with %s failed (%s); trying %s",
+                    ANALYSIS_MODEL, self._last_analysis_error or "no detail", model_id,
+                )
+            result = self.analyze_news_feed(
+                news_digest=self._without_known_refused(news_digest, model_id, device_config),
+                focus=focus,
+                model_id=model_id,
+                model_meta=ONE_MIN_META,
+                device_config=device_config,
+                traditional_chinese=traditional_chinese,
             )
-            news_digest = "\n".join(kept)
-        return self.analyze_news_feed(
-            news_digest=news_digest,
-            focus=focus,
-            model_id=ANALYSIS_FALLBACK_MODEL,
-            model_meta=ONE_MIN_META,
-            device_config=device_config,
-            traditional_chinese=traditional_chinese,
-        )
+            if result:
+                return result
+        return None
 
     def analyze_front_page(self, image_url: str, model_id: str, model_meta: dict, device_config, traditional_chinese: bool = False):
         if traditional_chinese:
