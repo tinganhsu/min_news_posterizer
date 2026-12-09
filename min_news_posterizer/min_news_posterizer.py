@@ -104,6 +104,10 @@ def _is_content_policy_violation(payload: dict) -> bool:
 
 # Most extra analysis calls spent finding which headlines the provider refuses.
 POLICY_PROBE_BUDGET = 24
+# Headlines a model refused are remembered this long, so later runs do not probe for them again.
+REFUSED_TTL_SECONDS = 7 * 24 * 3600
+REFUSED_MAX_ENTRIES = 200
+REFUSED_NAME = f"{PLUGIN_ID}_refused_headlines.json"
 # Longest provider error body kept in a log line (Cloudflare 5xx pages are ~10 KB of HTML).
 ERROR_DETAIL_LIMIT = 500
 
@@ -381,6 +385,51 @@ class NewspaperPoster(BasePlugin):
 
         return False
 
+    @staticmethod
+    def _refused_path(device_config) -> Path:
+        """Refused-headline memory, kept in the host's plugin image dir so it survives rebuilds."""
+        image_dir = getattr(device_config, "plugin_image_dir", None)
+        if isinstance(image_dir, (str, os.PathLike)) and str(image_dir):
+            return Path(image_dir) / REFUSED_NAME
+        return Path(__file__).parent / f".{REFUSED_NAME}"
+
+    @staticmethod
+    def _headline_key(line: str) -> str:
+        """The digest line without its "N. " position, which changes from fetch to fetch."""
+        return re.sub(r"^\s*\d+\.\s*", "", line).strip()
+
+    def _load_refused(self, model_id, device_config) -> dict:
+        """{headline key: unix time} the model refused within REFUSED_TTL_SECONDS."""
+        try:
+            data = json.loads(self._refused_path(device_config).read_text(encoding="utf-8"))
+            entries = data.get(model_id, {})
+        except (OSError, ValueError, AttributeError):
+            return {}
+        if not isinstance(entries, dict):
+            return {}
+        cutoff = time.time() - REFUSED_TTL_SECONDS
+        return {k: t for k, t in entries.items() if isinstance(t, (int, float)) and t >= cutoff}
+
+    def _remember_refused(self, model_id, lines, device_config) -> None:
+        """Add headlines the model refused on their own; never let a disk problem fail the render."""
+        path = self._refused_path(device_config)
+        try:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    data = {}
+            except (OSError, ValueError):
+                data = {}
+            entries = self._load_refused(model_id, device_config)
+            now = time.time()
+            for line in lines:
+                entries[self._headline_key(line)] = now
+            newest = sorted(entries.items(), key=lambda kv: kv[1], reverse=True)[:REFUSED_MAX_ENTRIES]
+            data[model_id] = dict(newest)
+            _atomic_write_json(path, data)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Could not save refused headlines: %s", e)
+
     def analyze_news_with_fallback(self, news_digest, focus, device_config, traditional_chinese=True):
         """Analyze the headlines with ANALYSIS_MODEL; if that fails, retry with ANALYSIS_FALLBACK_MODEL.
 
@@ -402,6 +451,14 @@ class NewspaperPoster(BasePlugin):
             "Headline analysis with %s failed (%s); trying %s",
             ANALYSIS_MODEL, self._last_analysis_error or "no detail", ANALYSIS_FALLBACK_MODEL,
         )
+        known = self._load_refused(ANALYSIS_FALLBACK_MODEL, device_config)
+        lines = news_digest.splitlines()
+        kept = [ln for ln in lines if self._headline_key(ln) not in known]
+        if kept and len(kept) < len(lines):
+            logger.info(
+                "Leaving out %d headline(s) that %s refused before", len(lines) - len(kept), ANALYSIS_FALLBACK_MODEL
+            )
+            news_digest = "\n".join(kept)
         return self.analyze_news_feed(
             news_digest=news_digest,
             focus=focus,
@@ -658,6 +715,7 @@ class NewspaperPoster(BasePlugin):
         best = None  # (headline count, parsed result) of the largest accepted part
         aborted = False
         refused = set()  # indices into ``lines``
+        alone = set()  # refused when sent on their own (not just in combination)
 
         def probe(indices):
             nonlocal calls, best, aborted
@@ -684,6 +742,7 @@ class NewspaperPoster(BasePlugin):
             """``indices`` as a whole is refused: find which headlines are to blame."""
             if len(indices) == 1:
                 refused.add(indices[0])
+                alone.add(indices[0])
                 return
             middle = len(indices) // 2
             outcomes = []
@@ -715,6 +774,8 @@ class NewspaperPoster(BasePlugin):
 
         for i in sorted(refused):
             logger.warning("Refused headline: %s", lines[i][:200])
+        if alone:
+            self._remember_refused(model_id, [lines[i] for i in sorted(alone)], device_config)
         if best is not None:
             logger.info(
                 "Analysis succeeded with %d of %d headlines (%d refused, %d extra calls)",

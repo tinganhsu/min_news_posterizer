@@ -34,6 +34,8 @@ To change them, edit `ANALYSIS_MODEL`, `ANALYSIS_FALLBACK_MODEL` and `IMAGE_MODE
 2. If that fails for any reason, the same list goes once to `gemini-3.1-flash-lite-preview`.
 3. Only if the fallback is refused too does the plug-in search for the refused headlines (by splitting the list, at most 24 extra calls), log each as `Refused headline: ...`, and choose the poster from everything else.
 
+Headlines found in step 3 are remembered (per model, in `min_news_posterizer_refused_headlines.json` in the plugin image folder, which survives rebuilds). Later runs leave them out of the list before step 2, so the search is not repeated. A headline is matched by its text, not its position in the list, and is forgotten after 7 days; delete the file to reset it.
+
 The analysis prompt is deliberately short, because the headline list it carries is most of the cost of every call.
 
 ## Screenshot
