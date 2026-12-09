@@ -509,9 +509,9 @@ class PluginIntegrationTests(unittest.TestCase):
 
         self.assertEqual(result["headline"], "台灣出口連五月成長")
         # exactly one call per model: no hunting for refused headlines when the fallback accepts them
-        self.assertEqual(self._models_called(sent), ["gpt-6-luna", "gemini-3.1-flash-lite"])
+        self.assertEqual(self._models_called(sent), ["gpt-6-luna", "gemini-3.1-flash-lite-preview"])
         self.assertIn("BAD headline 5", sent[1]["promptObject"]["prompt"])
-        self.assertTrue(any("trying gemini-3.1-flash-lite" in m for m in logs.output))
+        self.assertTrue(any("trying gemini-3.1-flash-lite-preview" in m for m in logs.output))
 
     def test_when_the_fallback_refuses_too_the_refused_headlines_are_searched_with_it(self):
         plugin = self.mod.NewspaperPoster(config={})
@@ -529,7 +529,7 @@ class PluginIntegrationTests(unittest.TestCase):
 
         self.assertIsNotNone(result)
         self.assertEqual(sent[0]["model"], "gpt-6-luna")
-        self.assertTrue(all(j["model"] == "gemini-3.1-flash-lite" for j in sent[1:]))
+        self.assertTrue(all(j["model"] == "gemini-3.1-flash-lite-preview" for j in sent[1:]))
         self.assertEqual(len([m for m in logs.output if "Refused headline:" in m]), 1)
         self.assertNotIn("BAD", sent[-1]["promptObject"]["prompt"])
 

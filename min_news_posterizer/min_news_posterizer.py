@@ -52,7 +52,9 @@ ANALYSIS_RETRY_DELAYS = (2, 6)
 # Headline analysis tries ANALYSIS_MODEL first; if that call fails for any reason
 # (most often a content-policy refusal) ANALYSIS_FALLBACK_MODEL gets the same input.
 ANALYSIS_MODEL = "gpt-6-luna"
-ANALYSIS_FALLBACK_MODEL = "gemini-3.1-flash-lite"
+# Verified against api.1min.ai/api/chat-with-ai: "gemini-3.1-flash-lite", "-lite" without
+# "-preview", and "gemini-3-flash-lite" all return UNSUPPORTED_MODEL.
+ANALYSIS_FALLBACK_MODEL = "gemini-3.1-flash-lite-preview"
 IMAGE_MODEL = "gpt-image-2.5-flare"
 ONE_MIN_META = {"provider": "1min"}
 

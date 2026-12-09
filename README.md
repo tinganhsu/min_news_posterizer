@@ -21,7 +21,7 @@ The models are fixed; there is nothing to choose in the settings page. Everythin
 
 | Step | Model |
 | --- | --- |
-| Pick and summarize the headline | `gpt-6-luna`, then `gemini-3.1-flash-lite` if that call fails |
+| Pick and summarize the headline | `gpt-6-luna`, then `gemini-3.1-flash-lite-preview` if that call fails |
 | Draw the poster | `gpt-image-2.5-flare` |
 
 To change them, edit `ANALYSIS_MODEL`, `ANALYSIS_FALLBACK_MODEL` and `IMAGE_MODEL` at the top of `min_news_posterizer/min_news_posterizer.py`. Settings saved by older versions (`imageModel`, `analysisModel`) are ignored.
@@ -31,7 +31,7 @@ To change them, edit `ANALYSIS_MODEL`, `ANALYSIS_FALLBACK_MODEL` and `IMAGE_MODE
 1min.ai moderates the text it is sent, and news about violent crime is often refused (`OPEN_AI_CONTENT_POLICY_VIOLATION`). Sending the same text again always gets the same answer, so it is never retried unchanged:
 
 1. The whole headline list goes to `gpt-6-luna`.
-2. If that fails for any reason, the same list goes once to `gemini-3.1-flash-lite`.
+2. If that fails for any reason, the same list goes once to `gemini-3.1-flash-lite-preview`.
 3. Only if the fallback is refused too does the plug-in search for the refused headlines (by splitting the list, at most 24 extra calls), log each as `Refused headline: ...`, and choose the poster from everything else.
 
 The analysis prompt is deliberately short, because the headline list it carries is most of the cost of every call.
