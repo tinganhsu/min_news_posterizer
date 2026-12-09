@@ -498,6 +498,47 @@ class PluginIntegrationTests(unittest.TestCase):
         self.assertLess(len(str(ctx.exception)), 800)
         self.assertTrue(str(ctx.exception).endswith("…"))
 
+    def _poster(self, color=(200, 30, 30)):
+        return Image.new("RGB", (640, 1024), color)  # 2:3, like the generated poster
+
+    def test_scale_to_fit_off_fills_the_screen_without_a_border(self):
+        out = self.mod._fit_to_screen(self._poster(), (1200, 1600), {"padImage": "false"})
+        self.assertEqual(out.size, (1200, 1600))
+        for xy in ((0, 0), (1199, 0), (0, 1599), (1199, 1599), (600, 800)):
+            self.assertEqual(out.getpixel(xy), (200, 30, 30))  # no blurred or coloured edge
+
+    def test_scale_to_fit_on_with_a_colour_keeps_the_whole_poster(self):
+        out = self.mod._fit_to_screen(
+            self._poster(), (1200, 1600),
+            {"padImage": "true", "backgroundOption": "color", "backgroundColor": "#0000ff"},
+        )
+        self.assertEqual(out.size, (1200, 1600))
+        self.assertEqual(out.getpixel((5, 800)), (0, 0, 255))      # side border is the colour
+        self.assertEqual(out.getpixel((600, 800)), (200, 30, 30))  # the poster is in the middle
+
+    def test_scale_to_fit_on_with_blur_pads_with_the_poster_blurred(self):
+        out = self.mod._fit_to_screen(
+            self._poster(), (1200, 1600), {"padImage": "true", "backgroundOption": "blur"}
+        )
+        self.assertEqual(out.size, (1200, 1600))
+        self.assertEqual(out.getpixel((600, 800)), (200, 30, 30))
+
+    def test_missing_pad_setting_means_off(self):
+        out = self.mod._fit_to_screen(self._poster(), (1200, 1600), {})
+        self.assertEqual(out.getpixel((0, 0)), (200, 30, 30))
+
+    def test_the_settings_page_sends_false_when_the_toggle_is_off(self):
+        """The hidden "false" must precede the checkbox, and the checkbox must carry "true"
+        (a form's last value wins), or the toggle could never be turned off."""
+        import re
+        from pathlib import Path
+        html = (Path(self.mod.__file__).parent / "settings.html").read_text(encoding="utf-8")
+        hidden = re.search(r'<input[^>]*type="hidden"[^>]*name="padImage"[^>]*value="(\w+)"', html)
+        box = re.search(r'<input[^>]*type="checkbox"[^>]*name="padImage"[^>]*value="(\w+)"', html)
+        self.assertEqual(hidden.group(1), "false")
+        self.assertEqual(box.group(1), "true")
+        self.assertLess(hidden.start(), box.start())
+
     def test_analyze_news_feed_backs_off_between_retries(self):
         plugin = self.mod.NewspaperPoster(config={})
         device_config = MagicMock()

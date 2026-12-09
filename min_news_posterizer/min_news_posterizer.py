@@ -194,6 +194,21 @@ def _setting_enabled(settings: dict, key: str) -> bool:
         return value
     return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
+def _fit_to_screen(img: Image.Image, target: tuple[int, int], settings: dict) -> Image.Image:
+    """Make the generated poster exactly the screen size.
+
+    Scale to Fit on: the whole poster stays visible and the leftover border is a
+    blurred copy of it (Background: Blur) or a solid colour. Off: the poster fills
+    the screen, cropping what does not fit, so there is no border and no stretching.
+    """
+    if _setting_enabled(settings, "padImage"):
+        if settings.get("backgroundOption") == "blur":
+            return pad_image_blur(img, target)
+        bg_hex = settings.get("backgroundColor") or "#ffffff"
+        background_color = ImageColor.getcolor(bg_hex, "RGB")
+        return ImageOps.pad(img, target, color=background_color, method=Image.Resampling.LANCZOS)
+    return ImageOps.fit(img, target, method=Image.Resampling.LANCZOS)
+
 def _resolve_source_type(settings: dict) -> str:
     source_type = (settings.get("sourceType") or "").strip().lower()
     if source_type in {"taiwan_rss", "newspaper"}:
@@ -1063,14 +1078,4 @@ class NewspaperPoster(BasePlugin):
         img = Image.open(BytesIO(r.content)).convert("RGB")
 
         # 4. Final Formatting (Scaling/Padding)
-        target_dimensions = (w, h)
-        if _setting_enabled(settings, "padImage"):
-            if settings.get("backgroundOption") == "blur":
-                return pad_image_blur(img, target_dimensions)
-            else:
-                bg_hex = settings.get("backgroundColor") or "#ffffff"
-                background_color = ImageColor.getcolor(bg_hex, "RGB")
-                return ImageOps.pad(img, target_dimensions, color=background_color, method=Image.Resampling.LANCZOS)
-
-        # Default to direct resize if padding isn't requested
-        return img.resize(target_dimensions, Image.Resampling.LANCZOS)
+        return _fit_to_screen(img, (w, h), settings)
