@@ -116,8 +116,10 @@ def _is_content_policy_violation(payload: dict) -> bool:
     text = f"{result.get('code', '')} {result.get('message', '')}".lower()
     return "content_policy" in text or "content policy" in text
 
-# How many times a rejected digest may be split in half to find a part the provider accepts.
-POLICY_SPLIT_DEPTH = 2
+# Most extra analysis calls spent finding which headlines the provider refuses.
+POLICY_PROBE_BUDGET = 16
+# Longest provider error body kept in a log line (Cloudflare 5xx pages are ~10 KB of HTML).
+ERROR_DETAIL_LIMIT = 500
 
 def _summarize_1min_payload(payload: dict, limit: int = 1500) -> str:
     """Compact payload for logs: skips team/user metadata that hides the useful fields."""
@@ -164,6 +166,8 @@ def _raise_for_1min_status(resp: requests.Response, action: str) -> None:
             detail = json.dumps(body, ensure_ascii=False)
         except Exception:
             detail = (resp.text or "").strip()
+        if len(detail) > ERROR_DETAIL_LIMIT:
+            detail = detail[:ERROR_DETAIL_LIMIT] + "…"
         if detail:
             raise RuntimeError(f"{action}: {e}; response: {detail}") from e
         raise RuntimeError(f"{action}: {e}") from e
@@ -513,7 +517,7 @@ class NewspaperPoster(BasePlugin):
         model_meta: dict,
         device_config,
         traditional_chinese: bool = True,
-        _split_depth: int = 0,
+        _probe: bool = False,
     ):
         if traditional_chinese:
             language_rule = (
@@ -595,15 +599,11 @@ class NewspaperPoster(BasePlugin):
                 if not text and _is_content_policy_violation(payload):
                     policy_blocked = True
                     self._last_analysis_error = f"content policy violation from {model_id}"
-                    lines = news_digest.splitlines()
                     logger.warning(
                         "News feed analysis refused by the provider's content policy (%d headlines). %s",
-                        len(lines),
+                        len(news_digest.splitlines()),
                         _summarize_1min_payload(payload),
                     )
-                    if len(lines) == 1:
-                        # Narrowed down to one item: say which, so a false positive can be reported.
-                        logger.warning("Refused headline: %s", lines[0][:300])
                     break  # the same input is refused again; do not resend it
 
                 if not text:
@@ -654,25 +654,94 @@ class NewspaperPoster(BasePlugin):
                 if status_code in (400, 401, 403, 404):
                     break
 
-        if policy_blocked and _split_depth < POLICY_SPLIT_DEPTH:
-            # One headline is probably what trips the filter: try each half of the
-            # list so the poster is picked from the part that is accepted.
+        self._policy_blocked = policy_blocked
+        if policy_blocked and not _probe:
             lines = news_digest.splitlines()
             if len(lines) > 1:
-                middle = len(lines) // 2
-                for part in (lines[:middle], lines[middle:]):
-                    logger.info("Retrying analysis with %d of %d headlines", len(part), len(lines))
-                    result = self.analyze_news_feed(
-                        news_digest="\n".join(part),
-                        focus=focus,
-                        model_id=model_id,
-                        model_meta=model_meta,
-                        device_config=device_config,
-                        traditional_chinese=traditional_chinese,
-                        _split_depth=_split_depth + 1,
-                    )
-                    if result:
-                        return result
+                return self._analyze_without_refused(
+                    lines, focus, model_id, model_meta, device_config, traditional_chinese
+                )
+            for line in lines:
+                logger.warning("Refused headline: %s", line[:200])
+        return None
+
+    def _analyze_without_refused(self, lines, focus, model_id, model_meta, device_config, traditional_chinese):
+        """Find the headlines the provider refuses, leave them out, and analyze the rest.
+
+        The whole list was refused. Bisect it to the individual refused headlines
+        (each is logged), then ask again with everything else so the poster is
+        still chosen from all the acceptable headlines. At most POLICY_PROBE_BUDGET
+        extra calls are made; if the search is cut short, the largest part the
+        provider accepted is used.
+        """
+        calls = 0
+        best = None  # (headline count, parsed result) of the largest accepted part
+        aborted = False
+        refused = set()  # indices into ``lines``
+
+        def probe(indices):
+            nonlocal calls, best, aborted
+            calls += 1
+            result = self.analyze_news_feed(
+                news_digest="\n".join(lines[i] for i in indices),
+                focus=focus,
+                model_id=model_id,
+                model_meta=model_meta,
+                device_config=device_config,
+                traditional_chinese=traditional_chinese,
+                _probe=True,
+            )
+            if result:
+                if best is None or len(indices) > best[0]:
+                    best = (len(indices), result)
+                return "ok"
+            if self._policy_blocked:
+                return "refused"
+            aborted = True  # a different failure (timeout, 5xx): stop guessing
+            return "error"
+
+        def narrow(indices):
+            """``indices`` as a whole is refused: find which headlines are to blame."""
+            if len(indices) == 1:
+                refused.add(indices[0])
+                return
+            middle = len(indices) // 2
+            outcomes = []
+            for half in (indices[:middle], indices[middle:]):
+                if aborted or calls >= POLICY_PROBE_BUDGET:
+                    outcomes.append("skipped")
+                    continue
+                outcome = probe(half)
+                outcomes.append(outcome)
+                if outcome == "refused":
+                    narrow(half)
+            if outcomes == ["ok", "ok"]:
+                # Each half is accepted alone but the whole is not: keep the part out.
+                # (A half that could not be tested stays in; it is not blamed.)
+                refused.update(indices)
+
+        remaining = list(range(len(lines)))
+        for _ in range(3):  # a few rounds, in case more than one headline is to blame
+            narrow(remaining)
+            remaining = [i for i in range(len(lines)) if i not in refused]
+            if aborted or not remaining or calls >= POLICY_PROBE_BUDGET:
+                break
+            outcome = probe(remaining)
+            if outcome == "ok":
+                break
+            if outcome != "refused":
+                break
+
+        for i in sorted(refused):
+            logger.warning("Refused headline: %s", lines[i][:200])
+        if best is not None:
+            logger.info(
+                "Analysis succeeded with %d of %d headlines (%d refused, %d extra calls)",
+                best[0], len(lines), len(refused), calls,
+            )
+            self._last_analysis_error = ""
+            return best[1]
+        self._last_analysis_error = f"content policy violation from {model_id}"
         return None
 
 

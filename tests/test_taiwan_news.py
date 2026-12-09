@@ -416,36 +416,87 @@ class PluginIntegrationTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)  # single headline: nothing to split, no identical retries
         self.assertEqual(self.mock_sleep.call_count, 0)
 
-    def test_content_policy_refusal_falls_back_to_the_part_that_is_accepted(self):
-        plugin = self.mod.NewspaperPoster(config={})
-        digest = "\n".join(["1. [A] fine", "2. [B] fine", "3. [C] BAD", "4. [D] fine"])
-        calls = []
+    def _digest(self, n, bad=()):
+        return "\n".join(f"{i}. [S] {'BAD ' if i in bad else ''}headline {i}" for i in range(1, n + 1))
 
+    def _post_refusing_bad(self, calls):
         def post(url, **kw):
             prompt = kw["json"]["promptObject"]["prompt"]
             calls.append(prompt)
             return self._policy_resp() if "BAD" in prompt else self._ok_resp()
+        return post
 
-        result = self._analyze(plugin, digest, post)
+    def test_refused_headline_is_found_logged_and_left_out(self):
+        plugin = self.mod.NewspaperPoster(config={})
+        calls = []
+        with self.assertLogs(self.mod.logger, level="WARNING") as logs:
+            result = self._analyze(plugin, self._digest(22, bad={7}), self._post_refusing_bad(calls))
 
         self.assertEqual(result["headline"], "台灣出口連五月成長")
-        # full list refused, first half (1,2) accepted: no further calls needed
-        self.assertEqual(len(calls), 2)
-        self.assertIn("BAD", calls[0])
-        self.assertNotIn("BAD", calls[1])
+        refused_lines = [m for m in logs.output if "Refused headline:" in m]
+        self.assertEqual(len(refused_lines), 1)
+        self.assertIn("7. [S] BAD headline 7", refused_lines[0])
+        # the answer comes from one call that contains every other headline
+        final = calls[-1]
+        self.assertNotIn("BAD", final)
+        for i in (1, 6, 8, 22):
+            self.assertIn(f"{i}. [S] headline {i}", final)
+        self.assertLessEqual(len(calls) - 1, self.mod.POLICY_PROBE_BUDGET)
 
-    def test_content_policy_split_gives_up_after_the_depth_limit(self):
+    def test_two_refused_headlines_are_both_found(self):
         plugin = self.mod.NewspaperPoster(config={})
-        digest = "\n".join(f"{i}. [S] BAD {i}" for i in range(1, 9))
+        calls = []
+        with self.assertLogs(self.mod.logger, level="WARNING") as logs:
+            result = self._analyze(plugin, self._digest(12, bad={2, 11}), self._post_refusing_bad(calls))
+
+        self.assertIsNotNone(result)
+        refused = [m for m in logs.output if "Refused headline:" in m]
+        self.assertEqual(len(refused), 2)
+        self.assertNotIn("BAD", calls[-1])
+
+    def test_everything_refused_gives_up_within_the_budget(self):
+        plugin = self.mod.NewspaperPoster(config={})
         calls = []
 
         def post(url, **kw):
             calls.append(1)
             return self._policy_resp()
 
-        self.assertIsNone(self._analyze(plugin, digest, post))
-        self.assertEqual(len(calls), 7)  # 1 full + 2 halves + 4 quarters
+        with self.assertLogs(self.mod.logger, level="WARNING"):
+            self.assertIsNone(self._analyze(plugin, self._digest(8, bad=set(range(1, 9))), post))
+        self.assertLessEqual(len(calls), self.mod.POLICY_PROBE_BUDGET + 1)
         self.assertIn("content policy", plugin._last_analysis_error)
+
+    def test_a_timeout_while_searching_uses_the_largest_accepted_part(self):
+        plugin = self.mod.NewspaperPoster(config={})
+        calls = []
+
+        def post(url, **kw):
+            calls.append(kw["json"]["promptObject"]["prompt"])
+            n = len(calls)
+            if n == 1:
+                return self._policy_resp()      # whole list refused
+            if n == 2:
+                return self._ok_resp()          # first half accepted
+            raise self.mod.requests.ConnectionError("timed out")  # second half: network error
+
+        with self.assertLogs(self.mod.logger, level="WARNING") as logs:
+            result = self._analyze(plugin, self._digest(8, bad={8}), post)
+
+        self.assertEqual(result["headline"], "台灣出口連五月成長")  # from the accepted half
+        # the half that could not be tested is not blamed
+        self.assertFalse([m for m in logs.output if "Refused headline:" in m])
+
+    def test_long_provider_error_pages_are_cut_in_the_log(self):
+        resp = MagicMock()
+        err = self.mod.requests.HTTPError("522 Server Error")
+        resp.raise_for_status.side_effect = err
+        resp.json.side_effect = ValueError("not json")
+        resp.text = "<html>" + "x" * 5000 + "</html>"
+        with self.assertRaises(RuntimeError) as ctx:
+            self.mod._raise_for_1min_status(resp, "Taiwan news feed analysis failed")
+        self.assertLess(len(str(ctx.exception)), 800)
+        self.assertTrue(str(ctx.exception).endswith("…"))
 
     def test_analyze_news_feed_backs_off_between_retries(self):
         plugin = self.mod.NewspaperPoster(config={})
