@@ -377,6 +377,74 @@ class PluginIntegrationTests(unittest.TestCase):
         self.assertEqual(mock_post.call_count, 1)
         self.assertIn("MODERATION_BLOCKED", str(ctx.exception))
 
+    def _policy_resp(self):
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = {"aiRecord": {"status": "FAILURE", "model": "gpt-6-luna", "aiRecordDetail": {
+            "resultObject": {"code": "OPEN_AI_CONTENT_POLICY_VIOLATION", "name": "ValidationError",
+                             "message": "The input content may violate our content policy"}}}}
+        return resp
+
+    def _ok_resp(self):
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = {"aiRecord": {"aiRecordDetail": {"resultObject": [
+            "HEADLINE: 台灣出口連五月成長\nSUBHEAD: AI伺服器需求推升科技業表現\n"
+            "SCENE: Cargo ships at Kaohsiung port."]}}}
+        return resp
+
+    def _analyze(self, plugin, digest, post):
+        device_config = MagicMock()
+        device_config.load_env_key.return_value = "test-api-key"
+        with patch.object(self.mod.requests, "post", side_effect=post):
+            return plugin.analyze_news_feed(
+                news_digest=digest, focus="Taiwan news", model_id="gpt-6-luna",
+                model_meta={"provider": "1min"}, device_config=device_config,
+            )
+
+    def test_content_policy_refusal_is_not_resent_unchanged(self):
+        plugin = self.mod.NewspaperPoster(config={})
+        calls = []
+
+        def post(url, **kw):
+            calls.append(kw["json"]["promptObject"]["prompt"])
+            return self._policy_resp()
+
+        self.assertIsNone(self._analyze(plugin, "1. [A] bad", post))
+        self.assertEqual(len(calls), 1)  # single headline: nothing to split, no identical retries
+        self.assertEqual(self.mock_sleep.call_count, 0)
+
+    def test_content_policy_refusal_falls_back_to_the_part_that_is_accepted(self):
+        plugin = self.mod.NewspaperPoster(config={})
+        digest = "\n".join(["1. [A] fine", "2. [B] fine", "3. [C] BAD", "4. [D] fine"])
+        calls = []
+
+        def post(url, **kw):
+            prompt = kw["json"]["promptObject"]["prompt"]
+            calls.append(prompt)
+            return self._policy_resp() if "BAD" in prompt else self._ok_resp()
+
+        result = self._analyze(plugin, digest, post)
+
+        self.assertEqual(result["headline"], "台灣出口連五月成長")
+        # full list refused, first half (1,2) accepted: no further calls needed
+        self.assertEqual(len(calls), 2)
+        self.assertIn("BAD", calls[0])
+        self.assertNotIn("BAD", calls[1])
+
+    def test_content_policy_split_gives_up_after_the_depth_limit(self):
+        plugin = self.mod.NewspaperPoster(config={})
+        digest = "\n".join(f"{i}. [S] BAD {i}" for i in range(1, 9))
+        calls = []
+
+        def post(url, **kw):
+            calls.append(1)
+            return self._policy_resp()
+
+        self.assertIsNone(self._analyze(plugin, digest, post))
+        self.assertEqual(len(calls), 7)  # 1 full + 2 halves + 4 quarters
+        self.assertIn("content policy", plugin._last_analysis_error)
+
     def test_analyze_news_feed_backs_off_between_retries(self):
         plugin = self.mod.NewspaperPoster(config={})
         device_config = MagicMock()

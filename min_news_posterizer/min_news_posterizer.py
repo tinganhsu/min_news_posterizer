@@ -104,6 +104,21 @@ def _extract_1min_result_text(payload: dict) -> str:
         return result.strip()
     return ""
 
+def _is_content_policy_violation(payload: dict) -> bool:
+    """True if 1min.ai refused the *input* (e.g. a headline trips the provider's moderation).
+
+    That answer is deterministic: sending the same text again gets the same refusal.
+    """
+    detail = ((payload or {}).get("aiRecord") or {}).get("aiRecordDetail") or {}
+    result = detail.get("resultObject")
+    if not isinstance(result, dict):
+        return False
+    text = f"{result.get('code', '')} {result.get('message', '')}".lower()
+    return "content_policy" in text or "content policy" in text
+
+# How many times a rejected digest may be split in half to find a part the provider accepts.
+POLICY_SPLIT_DEPTH = 2
+
 def _summarize_1min_payload(payload: dict, limit: int = 1500) -> str:
     """Compact payload for logs: skips team/user metadata that hides the useful fields."""
     record = (payload or {}).get("aiRecord") or {}
@@ -498,6 +513,7 @@ class NewspaperPoster(BasePlugin):
         model_meta: dict,
         device_config,
         traditional_chinese: bool = True,
+        _split_depth: int = 0,
     ):
         if traditional_chinese:
             language_rule = (
@@ -542,6 +558,7 @@ class NewspaperPoster(BasePlugin):
         )
 
         self._last_analysis_error = ""
+        policy_blocked = False
         client = self.get_analysis_client(device_config, model_meta)
         if not client:
             self._last_analysis_error = "1min.ai API key not configured"
@@ -574,6 +591,16 @@ class NewspaperPoster(BasePlugin):
                 _raise_for_1min_status(resp, "Taiwan news feed analysis failed")
                 payload = resp.json()
                 text = _extract_1min_result_text(payload)
+
+                if not text and _is_content_policy_violation(payload):
+                    policy_blocked = True
+                    self._last_analysis_error = f"content policy violation from {model_id}"
+                    logger.warning(
+                        "News feed analysis refused by the provider's content policy (%d headlines). %s",
+                        len(news_digest.splitlines()),
+                        _summarize_1min_payload(payload),
+                    )
+                    break  # the same input is refused again; do not resend it
 
                 if not text:
                     payload_preview = _summarize_1min_payload(payload)
@@ -623,6 +650,25 @@ class NewspaperPoster(BasePlugin):
                 if status_code in (400, 401, 403, 404):
                     break
 
+        if policy_blocked and _split_depth < POLICY_SPLIT_DEPTH:
+            # One headline is probably what trips the filter: try each half of the
+            # list so the poster is picked from the part that is accepted.
+            lines = news_digest.splitlines()
+            if len(lines) > 1:
+                middle = len(lines) // 2
+                for part in (lines[:middle], lines[middle:]):
+                    logger.info("Retrying analysis with %d of %d headlines", len(part), len(lines))
+                    result = self.analyze_news_feed(
+                        news_digest="\n".join(part),
+                        focus=focus,
+                        model_id=model_id,
+                        model_meta=model_meta,
+                        device_config=device_config,
+                        traditional_chinese=traditional_chinese,
+                        _split_depth=_split_depth + 1,
+                    )
+                    if result:
+                        return result
         return None
 
 
