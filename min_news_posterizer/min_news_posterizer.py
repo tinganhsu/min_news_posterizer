@@ -117,7 +117,7 @@ def _is_content_policy_violation(payload: dict) -> bool:
     return "content_policy" in text or "content policy" in text
 
 # Most extra analysis calls spent finding which headlines the provider refuses.
-POLICY_PROBE_BUDGET = 16
+POLICY_PROBE_BUDGET = 24
 # Longest provider error body kept in a log line (Cloudflare 5xx pages are ~10 KB of HTML).
 ERROR_DETAIL_LIMIT = 500
 
@@ -686,7 +686,7 @@ class NewspaperPoster(BasePlugin):
         The whole list was refused. Bisect it to the individual refused headlines
         (each is logged), then ask again with everything else so the poster is
         still chosen from all the acceptable headlines. At most POLICY_PROBE_BUDGET
-        extra calls are made; if the search is cut short, the largest part the
+        extra calls are made (the last is always kept for that final analysis); if the search is cut short, the largest part the
         provider accepted is used.
         """
         calls = 0
@@ -723,7 +723,8 @@ class NewspaperPoster(BasePlugin):
             middle = len(indices) // 2
             outcomes = []
             for half in (indices[:middle], indices[middle:]):
-                if aborted or calls >= POLICY_PROBE_BUDGET:
+                # Keep one call back for the final analysis of everything that is left.
+                if aborted or calls >= POLICY_PROBE_BUDGET - 1:
                     outcomes.append("skipped")
                     continue
                 outcome = probe(half)

@@ -1,6 +1,7 @@
 import importlib
 import sys
 import types
+import re
 import unittest
 from io import BytesIO
 from unittest.mock import MagicMock, patch
@@ -453,6 +454,21 @@ class PluginIntegrationTests(unittest.TestCase):
         refused = [m for m in logs.output if "Refused headline:" in m]
         self.assertEqual(len(refused), 2)
         self.assertNotIn("BAD", calls[-1])
+
+    def test_finding_two_refused_headlines_in_28_still_analyzes_all_the_rest(self):
+        """Real log: 28 headlines, #5 and #17 refused. The search used the whole budget and the
+        poster was then made from 7 headlines instead of the other 26."""
+        plugin = self.mod.NewspaperPoster(config={})
+        calls = []
+        with self.assertLogs(self.mod.logger, level="INFO") as logs:
+            result = self._analyze(plugin, self._digest(28, bad={5, 17}), self._post_refusing_bad(calls))
+
+        self.assertIsNotNone(result)
+        final = calls[-1]
+        self.assertNotIn("BAD", final)
+        self.assertEqual(len(re.findall(r"^\d+\. \[S\] headline", final, re.M)), 26)
+        self.assertTrue(any("Analysis succeeded with 26 of 28" in m for m in logs.output))
+        self.assertLessEqual(len(calls) - 1, self.mod.POLICY_PROBE_BUDGET)
 
     def test_everything_refused_gives_up_within_the_budget(self):
         plugin = self.mod.NewspaperPoster(config={})
