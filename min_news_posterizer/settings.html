@@ -204,40 +204,6 @@
     </div>
 </div>
 
-<!-- Generate the Image Model -->
-      <div class="collapsible">
-              <button type="button" class="collapsible-header" onclick="toggleCollapsible(this)">
-              Model Settings <span class="collapsible-icon">▼</span>
-              </button>
-
-          <div class="settings-container collapsible-content">
-
-              <div class="form-group">
-                <label for="imageModel" class="form-label">Image Model:</label>
-                <select id="imageModel" name="imageModel" class="form-input"
-                  {% if image_models is not defined or (image_models|length == 0) %}disabled{% endif %}>
-                  {% if image_models is defined and image_models|length > 0 %}
-                  {% for m in image_models %}
-                  <option value="{{ m['id'] }}">{{ m['label'] }}</option>
-                  {% endfor %}
-                    {% endif %}
-                  </select>
-              </div>
-
-            <div class="form-group">
-              <label for="analysisModel" class="form-label">Analysis Model:</label>
-              <select id="analysisModel" name="analysisModel" class="form-input"
-                {% if analysis_models is not defined or (analysis_models|length == 0) %}disabled{% endif %}>
-                {% if analysis_models is defined and analysis_models|length > 0 %}
-                {% for m in analysis_models %}
-                <option value="{{ m['id'] }}">{{ m['label'] }}</option>
-                {% endfor %}
-                {% endif %}
-              </select>
-            </div>    
-    </div> 
-  </div>
-
 <script>
     // Pass the newspapers data as a JavaScript object
     const newspapers = {{ newspapers|tojson }};
@@ -579,8 +545,6 @@ async function confirmVibeDelete() {
       padImage: !!document.getElementById("padImage")?.checked,
       backgroundOption: _getRadioValue("backgroundOption") || "blur",
       backgroundColor: (document.getElementById("backgroundColor")?.value || "#ffffff"),
-      imageModel: (document.getElementById("imageModel")?.value || ""),
-      analysisModel: (document.getElementById("analysisModel")?.value || ""),
     };
   }
 
@@ -622,20 +586,13 @@ async function confirmVibeDelete() {
       document.getElementById("backgroundColor").value = saved.backgroundColor;
     }
 
-    // AI Models
-    if (saved.imageModel && document.getElementById("imageModel")) {
-      document.getElementById("imageModel").value = saved.imageModel;
-    }
-    if (saved.analysisModel && document.getElementById("analysisModel")) {
-      document.getElementById("analysisModel").value = saved.analysisModel;
-    }
   }
 
   function _wireUiAutosave() {
     const save = () => _lsWrite(_captureUiSettings());
 
     // Save on changes
-    ["sourceType", "twNewsFeed", "customRssUrl", "vibeSelect", "randomVibe", "traditionalChinese", "padImage", "backgroundColor", "imageModel", "analysisModel"].forEach((id) => {
+    ["sourceType", "twNewsFeed", "customRssUrl", "vibeSelect", "randomVibe", "traditionalChinese", "padImage", "backgroundColor"].forEach((id) => {
       const el = document.getElementById(id);
       if (!el) return;
       el.addEventListener("change", save);

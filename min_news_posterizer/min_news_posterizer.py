@@ -48,29 +48,13 @@ LAST_SUCCESS_NAME = f"{PLUGIN_ID}_last_success.png"
 # Seconds to wait before attempts 2, 3, ... of the news analysis call.
 ANALYSIS_RETRY_DELAYS = (2, 6)
 
-# Model registry - Image = 1min.ai, Front Page Analysis = 1min.ai
-MODEL_CATALOG = {
-    "image": {
-        "gpt-image-2.5-sunburst":           {"label": "GPT Image 2.5 Sunburst (1min.ai)",         "provider": "1min"},
-        "gpt-image-2.5-flare":              {"label": "GPT Image 2.5 Flare (1min.ai)",            "provider": "1min"},
-        "gemini-3.1-flash-image-preview":   {"label": "Gemini 3.1 Flash Image Preview (1min.ai)", "provider": "1min"},
-        "gemini-3-pro-image-preview":       {"label": "Gemini 3 Pro Image Preview (1min.ai)",     "provider": "1min"},
-    },
-    "analysis": {
-        "gpt-6-luna":  {"label": "GPT-6 Luna (1min.ai)",  "provider": "1min"},
-    },
-}
-
-DEFAULT_MODELS = {
-    "image": "gpt-image-2.5-flare",
-    # default headline analysis to GPT-6 Luna through 1min.ai.
-    "analysis": os.getenv("VISION_MODEL", "gpt-6-luna").strip(),
-}
-
-MODEL_ALIASES = {
-    "gemini-3-pro": "gemini-3-pro-image-preview",
-    "gemini-3.1-flash": "gemini-3.1-flash-image-preview",
-}
+# Models are fixed, not user-selectable. Everything goes through 1min.ai.
+# Headline analysis tries ANALYSIS_MODEL first; if that call fails for any reason
+# (most often a content-policy refusal) ANALYSIS_FALLBACK_MODEL gets the same input.
+ANALYSIS_MODEL = "gpt-6-luna"
+ANALYSIS_FALLBACK_MODEL = "gemini-3.1-flash-lite"
+IMAGE_MODEL = "gpt-image-2.5-flare"
+ONE_MIN_META = {"provider": "1min"}
 
 # Fixes Issue with the api key appearing blank and not rendering the drop-downs properly 
 def _has_key(v) -> bool:
@@ -171,22 +155,6 @@ def _raise_for_1min_status(resp: requests.Response, action: str) -> None:
         if detail:
             raise RuntimeError(f"{action}: {e}; response: {detail}") from e
         raise RuntimeError(f"{action}: {e}") from e
-
-# Choose the user-selected image/analysis model from settings
-def _pick_model(settings: dict, kind: str):
-    key = "imageModel" if kind == "image" else "analysisModel"
-    raw_model_id = (settings.get(key) or DEFAULT_MODELS.get(kind, "") or "").strip()
-    model_id = MODEL_ALIASES.get(raw_model_id, raw_model_id)
-
-    if model_id not in MODEL_CATALOG[kind]:
-        logger.warning(f"Unknown {kind} model '{raw_model_id}', defaulting to {DEFAULT_MODELS.get(kind)}")
-        model_id = (DEFAULT_MODELS.get(kind) or "").strip()
-
-    if model_id not in MODEL_CATALOG[kind]:
-        model_id = next(iter(MODEL_CATALOG[kind].keys()))
-        logger.warning(f"{kind} default also invalid; falling back to first catalog entry: {model_id}")
-
-    return model_id, MODEL_CATALOG[kind][model_id]
 
 def _setting_enabled(settings: dict, key: str) -> bool:
     value = settings.get(key)
@@ -372,27 +340,6 @@ class NewspaperPoster(BasePlugin):
         template_params["taiwan_news_feeds"] = get_taiwan_feed_options()
         template_params["default_taiwan_feed"] = DEFAULT_TAIWAN_FEED_ID
 
-        # ---- key presence (dotenv already loaded above) ----
-        one_min_key = _load_1min_api_key()
-
-        # ---- IMAGE models ----
-        image_models = []
-        for model_id, meta in MODEL_CATALOG["image"].items():
-            provider = (meta or {}).get("provider")
-            if provider == "1min" and not _has_key(one_min_key):
-                continue
-            image_models.append({"id": model_id, "label": meta.get("label", model_id)})
-        template_params["image_models"] = image_models  # always present
-
-        # ---- ANALYSIS models ----
-        analysis_models = []
-        for model_id, meta in MODEL_CATALOG["analysis"].items():
-            provider = (meta or {}).get("provider")
-            if provider == "1min" and not _has_key(one_min_key):
-                continue
-            analysis_models.append({"id": model_id, "label": meta.get("label", model_id)})
-        template_params["analysis_models"] = analysis_models  # always present
-
         return template_params
 
     def get_analysis_client(self, device_config, model_meta):
@@ -431,6 +378,36 @@ class NewspaperPoster(BasePlugin):
             return True
 
         return False
+
+    def analyze_news_with_fallback(self, news_digest, focus, device_config, traditional_chinese=True):
+        """Analyze the headlines with ANALYSIS_MODEL; if that fails, retry with ANALYSIS_FALLBACK_MODEL.
+
+        The first model is not asked to hunt for the refused headlines: the fallback gets
+        the complete list first, and only if it is refused too is the list narrowed down.
+        """
+        result = self.analyze_news_feed(
+            news_digest=news_digest,
+            focus=focus,
+            model_id=ANALYSIS_MODEL,
+            model_meta=ONE_MIN_META,
+            device_config=device_config,
+            traditional_chinese=traditional_chinese,
+            _probe=True,
+        )
+        if result:
+            return result
+        logger.warning(
+            "Headline analysis with %s failed (%s); trying %s",
+            ANALYSIS_MODEL, self._last_analysis_error or "no detail", ANALYSIS_FALLBACK_MODEL,
+        )
+        return self.analyze_news_feed(
+            news_digest=news_digest,
+            focus=focus,
+            model_id=ANALYSIS_FALLBACK_MODEL,
+            model_meta=ONE_MIN_META,
+            device_config=device_config,
+            traditional_chinese=traditional_chinese,
+        )
 
     def analyze_front_page(self, image_url: str, model_id: str, model_meta: dict, device_config, traditional_chinese: bool = False):
         if traditional_chinese:
@@ -534,47 +511,33 @@ class NewspaperPoster(BasePlugin):
         traditional_chinese: bool = True,
         _probe: bool = False,
     ):
+        # Short on purpose: every call also carries the whole headline list.
         if traditional_chinese:
-            language_rule = (
-                "Write HEADLINE and SUBHEAD in natural Traditional Chinese as used in Taiwan (繁體中文). "
-                "Use Traditional characters only, never Simplified. Use Taiwanese terminology and names."
-            )
-            length_rule = (
-                "- HEADLINE: at most 12 Chinese characters.\n"
-                "- SUBHEAD: at most 20 Chinese characters.\n"
-                "- Use common, everyday characters; avoid rare or archaic characters.\n"
+            prompt_text = (
+                "選出今天最重要的一則新聞，寫成海報文字。"
+                f"編輯方向：{focus}。"
+                "只用清單中的事實，不要編造名字、數字或地點。"
+                "避開八卦、廣告和點擊誘餌。不要出現媒體名稱、引號、表情符號。\n\n"
+                "只輸出三行：\n"
+                "HEADLINE: 繁體中文（台灣用語），12 字以內\n"
+                "SUBHEAD: 繁體中文，20 字以內，補充「誰做了什麼」，不重複標題\n"
+                "SCENE: 一句英文，描述要畫的主角、地點和 1-3 個物件，不要要求文字\n\n"
+                "新聞清單：\n"
+                f"{news_digest}\n"
             )
         else:
-            language_rule = "Write HEADLINE and SUBHEAD in concise, natural English."
-            length_rule = (
-                "- HEADLINE: at most 8 words.\n"
-                "- SUBHEAD: at most 14 words.\n"
+            prompt_text = (
+                "Pick the single most important news event of the day and write the text for a news poster. "
+                f"Editorial focus: {focus}. "
+                "Use only facts from the list; do not invent names, numbers or places. "
+                "Avoid gossip, ads and clickbait. No outlet names, quotation marks or emoji.\n\n"
+                "Output exactly three lines:\n"
+                "HEADLINE: at most 8 words\n"
+                "SUBHEAD: at most 14 words; say who did what; do not repeat the headline\n"
+                "SCENE: one English sentence: the main person or actor, the place, 1-3 key objects; ask for no text\n\n"
+                "NEWS LIST:\n"
+                f"{news_digest}\n"
             )
-
-        prompt_text = (
-            "You are a senior news editor in Taiwan selecting today's single biggest headline for a stylized news poster.\n"
-            f"EDITORIAL FOCUS: {focus}.\n"
-            "Below is today's list of latest headlines from Taiwan and international news feeds.\n\n"
-            "TASK:\n"
-            "1. Pick the SINGLE most important, high-impact news event of the day (prefer major Taiwan or global "
-            "policy, economy, tech, diplomacy, or public-interest stories covered across multiple outlets; avoid "
-            "celebrity gossip, trivial local incidents, clickbait, or promotions).\n"
-            "2. Write the poster text so a reader understands the event at a glance.\n"
-            f"LANGUAGE: {language_rule}\n\n"
-            "OUTPUT FORMAT (exactly these 3 lines, nothing else):\n"
-            "HEADLINE: <short, punchy poster headline>\n"
-            "SUBHEAD: <one sentence saying who did what / what happened>\n"
-            "SCENE: <one English sentence describing what to draw: the main person or actor, the place, and 1-3 key objects>\n\n"
-            "RULES:\n"
-            f"{length_rule}"
-            "- SUBHEAD must add information and must NOT repeat the headline.\n"
-            "- Use only facts from the provided news list; do not invent names, numbers, or places.\n"
-            "- No media outlet names, dates, bylines, quotation marks, emoji, or hashtags.\n"
-            "- SCENE must not ask for any text or lettering.\n"
-            "- Do not explain your choice or mention uncertainty.\n\n"
-            "TODAY'S NEWS LIST:\n"
-            f"{news_digest}\n"
-        )
 
         self._last_analysis_error = ""
         policy_blocked = False
@@ -918,14 +881,11 @@ class NewspaperPoster(BasePlugin):
                 )
 
             news_digest = format_news_digest(items)
-            analysis_model_id, analysis_meta = _pick_model(settings, "analysis")
             # Taiwan RSS mode always renders Traditional Chinese poster text.
             traditional_chinese = True
-            analysis = self.analyze_news_feed(
+            analysis = self.analyze_news_with_fallback(
                 news_digest=news_digest,
                 focus=focus,
-                model_id=analysis_model_id,
-                model_meta=analysis_meta,
                 device_config=device_config,
                 traditional_chinese=traditional_chinese,
             )
@@ -958,16 +918,25 @@ class NewspaperPoster(BasePlugin):
                     if check.status_code == 200:
                         logger.info(f"Found {newspaper_slug} for day {date.day}. Starting analysis...")
 
-                        analysis_model_id, analysis_meta = _pick_model(settings, "analysis")
-
-                        # Call analysis with the required device_config argument
                         analysis = self.analyze_front_page(
                             image_url,
-                            analysis_model_id,
-                            analysis_meta,
+                            ANALYSIS_MODEL,
+                            ONE_MIN_META,
                             device_config,
                             traditional_chinese=traditional_chinese,
                         )
+                        if not analysis:
+                            logger.warning(
+                                "Front page analysis with %s failed; trying %s",
+                                ANALYSIS_MODEL, ANALYSIS_FALLBACK_MODEL,
+                            )
+                            analysis = self.analyze_front_page(
+                                image_url,
+                                ANALYSIS_FALLBACK_MODEL,
+                                ONE_MIN_META,
+                                device_config,
+                                traditional_chinese=traditional_chinese,
+                            )
 
                         # If analysis returns None (due to refusal markers), the loop continues to the next day
                         if analysis:
@@ -1002,7 +971,7 @@ class NewspaperPoster(BasePlugin):
             raise RuntimeError("1min.ai API key not found (ONE_MIN_AI_API_KEY).")
 
         # 1. Resolve Model and Display Dimensions
-        image_model_id, _image_meta = _pick_model(settings, "image")
+        image_model_id = IMAGE_MODEL
         orientation = (device_config.get_config("orientation") or "horizontal").lower()
         w, h = device_config.get_resolution()
 
@@ -1014,34 +983,16 @@ class NewspaperPoster(BasePlugin):
 
         # Map display orientation to the requested generation size.
         is_horizontal = (orientation == "horizontal")
-        aspect_ratio = "3:2" if is_horizontal else "2:3"
         # 1024x640 is the smallest size GPT Image 2.5 allows (655,360 px); enough for e-ink.
         size = "1024x640" if is_horizontal else "640x1024"
 
-        if image_model_id == "gemini-3.1-flash-image-preview":
-            prompt_object = {
-                "prompt": ai_prompt,
-                "imageSize": "2K",
-                "aspectRatio": aspect_ratio,
-                "temperature": 1.0,
-                "topP": 0.95,
-            }
-        elif image_model_id == "gemini-3-pro-image-preview":
-            prompt_object = {
-                "prompt": ai_prompt,
-                "imageSize": "2K",
-                "temperature": 1.0,
-                "topP": 0.95,
-            }
-        else:
-            # gpt-image-2.5-sunburst, gpt-image-2.5-flare
-            prompt_object = {
-                "prompt": ai_prompt,
-                "n": 1,
-                "size": size,
-                "quality": "medium",
-                "output_format": "png",
-            }
+        prompt_object = {
+            "prompt": ai_prompt,
+            "n": 1,
+            "size": size,
+            "quality": "medium",
+            "output_format": "png",
+        }
 
         logger.info(f"Generating image: {image_model_id} | {size}")
 

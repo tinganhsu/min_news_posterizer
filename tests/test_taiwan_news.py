@@ -374,8 +374,12 @@ class PluginIntegrationTests(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx:
                 plugin.generate_image({"sourceType": "taiwan_rss"}, device_config)
 
-        # Should not retry deterministic 400 errors and should expose the reason in RuntimeError.
-        self.assertEqual(mock_post.call_count, 1)
+        # Should not retry deterministic 400 errors (one call per model) and should expose the reason.
+        self.assertEqual(mock_post.call_count, 2)
+        self.assertEqual(
+            [c.kwargs["json"]["model"] for c in mock_post.call_args_list],
+            [self.mod.ANALYSIS_MODEL, self.mod.ANALYSIS_FALLBACK_MODEL],
+        )
         self.assertIn("MODERATION_BLOCKED", str(ctx.exception))
 
     def _policy_resp(self):
@@ -469,6 +473,94 @@ class PluginIntegrationTests(unittest.TestCase):
         self.assertEqual(len(re.findall(r"^\d+\. \[S\] headline", final, re.M)), 26)
         self.assertTrue(any("Analysis succeeded with 26 of 28" in m for m in logs.output))
         self.assertLessEqual(len(calls) - 1, self.mod.POLICY_PROBE_BUDGET)
+
+    def _models_called(self, calls_json):
+        return [j["model"] for j in calls_json]
+
+    def test_the_main_model_is_used_and_the_fallback_is_not_called_when_it_works(self):
+        plugin = self.mod.NewspaperPoster(config={})
+        sent = []
+
+        def post(url, **kw):
+            sent.append(kw["json"])
+            return self._ok_resp()
+
+        device_config = MagicMock()
+        device_config.load_env_key.return_value = "test-api-key"
+        with patch.object(self.mod.requests, "post", side_effect=post):
+            result = plugin.analyze_news_with_fallback(self._digest(5), "Taiwan news", device_config)
+
+        self.assertIsNotNone(result)
+        self.assertEqual(self._models_called(sent), ["gpt-6-luna"])
+
+    def test_a_refusal_goes_to_the_fallback_model_with_the_whole_list(self):
+        plugin = self.mod.NewspaperPoster(config={})
+        sent = []
+
+        def post(url, **kw):
+            sent.append(kw["json"])
+            return self._policy_resp() if kw["json"]["model"] == "gpt-6-luna" else self._ok_resp()
+
+        device_config = MagicMock()
+        device_config.load_env_key.return_value = "test-api-key"
+        with patch.object(self.mod.requests, "post", side_effect=post):
+            with self.assertLogs(self.mod.logger, level="WARNING") as logs:
+                result = plugin.analyze_news_with_fallback(self._digest(28, bad={5, 17}), "Taiwan news", device_config)
+
+        self.assertEqual(result["headline"], "台灣出口連五月成長")
+        # exactly one call per model: no hunting for refused headlines when the fallback accepts them
+        self.assertEqual(self._models_called(sent), ["gpt-6-luna", "gemini-3.1-flash-lite"])
+        self.assertIn("BAD headline 5", sent[1]["promptObject"]["prompt"])
+        self.assertTrue(any("trying gemini-3.1-flash-lite" in m for m in logs.output))
+
+    def test_when_the_fallback_refuses_too_the_refused_headlines_are_searched_with_it(self):
+        plugin = self.mod.NewspaperPoster(config={})
+        sent = []
+
+        def post(url, **kw):
+            sent.append(kw["json"])
+            return self._policy_resp() if "BAD" in kw["json"]["promptObject"]["prompt"] else self._ok_resp()
+
+        device_config = MagicMock()
+        device_config.load_env_key.return_value = "test-api-key"
+        with patch.object(self.mod.requests, "post", side_effect=post):
+            with self.assertLogs(self.mod.logger, level="WARNING") as logs:
+                result = plugin.analyze_news_with_fallback(self._digest(12, bad={3}), "Taiwan news", device_config)
+
+        self.assertIsNotNone(result)
+        self.assertEqual(sent[0]["model"], "gpt-6-luna")
+        self.assertTrue(all(j["model"] == "gemini-3.1-flash-lite" for j in sent[1:]))
+        self.assertEqual(len([m for m in logs.output if "Refused headline:" in m]), 1)
+        self.assertNotIn("BAD", sent[-1]["promptObject"]["prompt"])
+
+    def test_the_analysis_prompt_is_short_and_carries_the_list(self):
+        plugin = self.mod.NewspaperPoster(config={})
+        sent = []
+
+        def post(url, **kw):
+            sent.append(kw["json"]["promptObject"]["prompt"])
+            return self._ok_resp()
+
+        device_config = MagicMock()
+        device_config.load_env_key.return_value = "test-api-key"
+        digest = "1. [S] headline one"
+        with patch.object(self.mod.requests, "post", side_effect=post):
+            plugin.analyze_news_feed(digest, "Taiwan news", self.mod.ANALYSIS_MODEL, self.mod.ONE_MIN_META, device_config)
+        prompt = sent[0]
+        self.assertTrue(prompt.endswith("新聞清單：\n" + digest + "\n"))
+        for label in ("HEADLINE:", "SUBHEAD:", "SCENE:"):
+            self.assertIn(label, prompt)
+        self.assertLess(len(prompt) - len(digest), 400)
+
+    def test_models_are_fixed_and_not_offered_in_the_settings_page(self):
+        from pathlib import Path
+        self.assertEqual(self.mod.ANALYSIS_MODEL, "gpt-6-luna")
+        self.assertEqual(self.mod.IMAGE_MODEL, "gpt-image-2.5-flare")
+        html = (Path(self.mod.__file__).parent / "settings.html").read_text(encoding="utf-8")
+        for name in ("imageModel", "analysisModel", "image_models", "analysis_models"):
+            self.assertNotIn(name, html)
+        # a setting saved by an older version cannot change the model
+        self.assertFalse(hasattr(self.mod, "_pick_model"))
 
     def test_everything_refused_gives_up_within_the_budget(self):
         plugin = self.mod.NewspaperPoster(config={})
